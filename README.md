@@ -38,22 +38,25 @@ projects.
 Using a virtual environment:
 
 ```bash
-git clone <repository-url> workorder-mcp
+git clone https://github.com/jlitewski/workorder-mcp.git
 cd workorder-mcp
 python -m venv .venv
-.venv/bin/python -m pip install -e .
+source .venv/bin/activate
+python -m pip install -e .
 ```
 
-The console command is:
+On Windows, activate with `.venv\Scripts\activate`.
+
+After activation, run the server with:
 
 ```bash
-.venv/bin/workorder-mcp
+workorder-mcp
 ```
 
 You can also run the package directly:
 
 ```bash
-.venv/bin/python -m workorder_mcp
+python -m workorder_mcp
 ```
 
 ## Install once for all projects
@@ -62,30 +65,27 @@ For normal use, the server only needs to be installed once. Each OpenCode
 workspace starts its own server process in that workspace, which gives each
 project a separate database.
 
-Option 1: point OpenCode at this repository's existing virtual environment:
-
-```text
-~/workorder-mcp/.venv/bin/workorder-mcp
-```
+Option 1: install it on `PATH` and use the `workorder-mcp` command directly.
 
 Option 2: install the built wheel into a stable per-user environment:
 
 ```bash
 python -m venv ~/.local/share/workorder-mcp/venv
 ~/.local/share/workorder-mcp/venv/bin/python -m pip install \
-  ~/workorder-mcp/dist/workorder_mcp-0.1.0-py3-none-any.whl
+  /path/to/workorder-mcp/dist/workorder_mcp-*.whl
 mkdir -p ~/.local/bin
 ln -sf ~/.local/share/workorder-mcp/venv/bin/workorder-mcp \
   ~/.local/bin/workorder-mcp
 ```
 
 Then use `workorder-mcp` in OpenCode if `~/.local/bin` is on `PATH`; otherwise
-use the absolute path.
+use the absolute path to the executable. On Windows, use a normal per-user
+virtual environment and add its `Scripts` directory to `PATH`.
 
 ### Build distributions
 
 ```bash
-.venv/bin/python -m build
+python -m build
 ```
 
 This creates a wheel and source distribution under `dist/`.
@@ -102,23 +102,20 @@ working directory at its default so each workspace gets its own database.
     "servers": {
       "workorder": {
         "type": "local",
-        "command": ["/absolute/path/to/workorder-mcp/.venv/bin/workorder-mcp"]
+        "command": ["workorder-mcp"]
       }
     }
   }
 }
 ```
 
-If `workorder-mcp` is already on `PATH`, use:
-
-```jsonc
-"command": ["workorder-mcp"]
-```
+If `workorder-mcp` is not on `PATH`, replace the command with the absolute path
+to the executable installed in your environment.
 
 You can also add it with the OpenCode CLI:
 
 ```bash
-opencode mcp add workorder --global -- /absolute/path/to/workorder-mcp
+opencode mcp add workorder --global -- "$(command -v workorder-mcp)"
 ```
 
 Do not set `pool: true` for this server. A shared connection would prevent each
@@ -131,13 +128,13 @@ behavior. Do not set `cwd` to the server repository or another fixed directory.
 `WORKORDER_DB_PATH` overrides the automatically discovered location:
 
 ```bash
-WORKORDER_DB_PATH=/tmp/workorders.sqlite workorder-mcp
+WORKORDER_DB_PATH=/path/to/workorders.sqlite workorder-mcp
 ```
 
 The CLI also supports an explicit path:
 
 ```bash
-workorder-mcp --db /tmp/workorders.sqlite
+workorder-mcp --db /path/to/workorders.sqlite
 ```
 
 ## Tools
@@ -241,10 +238,13 @@ copied independently while the server is running.
 
 ```bash
 python -m venv .venv
-.venv/bin/python -m pip install -e '.[dev]'
-.venv/bin/pytest
-.venv/bin/ruff check .
+source .venv/bin/activate
+python -m pip install -e '.[dev]'
+pytest
+ruff check .
 ```
+
+On Windows, activate with `.venv\Scripts\activate`.
 
 The test suite includes:
 

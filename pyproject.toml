@@ -27,6 +27,11 @@ dev = [
 [project.scripts]
 workorder-mcp = "workorder_mcp.server:main"
 
+[project.urls]
+Homepage = "https://github.com/jlitewski/workorder-mcp"
+Repository = "https://github.com/jlitewski/workorder-mcp"
+Issues = "https://github.com/jlitewski/workorder-mcp/issues"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/workorder_mcp"]
 
