@@ -1,0 +1,318 @@
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from workorder_mcp.db import (
+    REQUIRED_TABLES,
+    REQUIRED_TRIGGERS,
+    SCHEMA_VERSION,
+    Database,
+    default_database_path,
+)
+from workorder_mcp.errors import DatabaseError, SchemaVersionError
+
+
+def make_database(tmp_path: Path) -> Database:
+    database = Database(tmp_path / "project" / ".agents" / "workorders.sqlite")
+    database.initialize()
+    return database
+
+
+def insert_group(connection: sqlite3.Connection, name: str = "Backend") -> int:
+    connection.execute(
+        """
+        INSERT INTO groups (
+            name, name_key, shorthand, shorthand_index, brief, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (name, name.casefold(), "A", 1, "Backend work", "2026-12-02T00:00:00Z"),
+    )
+    row = connection.execute("SELECT last_insert_rowid()").fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def insert_workorder(
+    connection: sqlite3.Connection,
+    group_id: int,
+    *,
+    number: int = 1,
+    public_id: str = "A-1",
+) -> int:
+    connection.execute(
+        """
+        INSERT INTO workorders (
+            public_id, group_id, number, title, brief, kind, status,
+            created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            public_id,
+            group_id,
+            number,
+            "Fix login",
+            "Login fails",
+            "bug",
+            "open",
+            "2026-12-02T00:00:00Z",
+            "2026-12-02T00:00:00Z",
+        ),
+    )
+    row = connection.execute("SELECT last_insert_rowid()").fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def test_initialize_creates_database_and_parent_directory(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+
+    assert database.path.exists()
+    assert database.path.parent.name == ".agents"
+
+
+def test_initialize_sets_schema_version_and_objects(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    connection = database.connect()
+    try:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        tables = {
+            row["name"]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        triggers = {
+            row["name"]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+        }
+    finally:
+        connection.close()
+
+    assert version == SCHEMA_VERSION
+    assert tables >= REQUIRED_TABLES
+    assert triggers >= REQUIRED_TRIGGERS
+
+
+def test_initialize_is_idempotent(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    database.initialize()
+    database.initialize()
+
+    connection = database.connect()
+    try:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    finally:
+        connection.close()
+
+
+def test_newer_schema_version_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "future.sqlite"
+    connection = sqlite3.connect(path)
+    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+    connection.close()
+
+    database = Database(path)
+    with pytest.raises(SchemaVersionError, match="uses schema version"):
+        database.initialize()
+
+
+def test_unversioned_tables_are_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "partial.sqlite"
+    connection = sqlite3.connect(path)
+    connection.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+    connection.close()
+
+    database = Database(path)
+    with pytest.raises(DatabaseError, match="unversioned workorder tables"):
+        database.initialize()
+
+
+def test_corrupt_database_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "corrupt.sqlite"
+    path.write_bytes(b"not a sqlite database")
+
+    database = Database(path)
+    with pytest.raises(DatabaseError, match="Could not open database"):
+        database.initialize()
+
+
+def test_database_parent_as_file_is_rejected(tmp_path: Path) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+
+    database = Database(blocker / "workorders.sqlite")
+    with pytest.raises(DatabaseError, match="Could not open database"):
+        database.initialize()
+
+
+def test_missing_trigger_is_rejected(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    connection = database.connect()
+    try:
+        connection.execute("DROP TRIGGER workorder_history_no_update")
+    finally:
+        connection.close()
+
+    with pytest.raises(SchemaVersionError, match="missing required triggers"):
+        database.initialize()
+
+
+def test_connections_enable_foreign_keys_and_wal(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    connection = database.connect()
+    try:
+        foreign_keys = connection.execute("PRAGMA foreign_keys").fetchone()[0]
+        journal_mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+    finally:
+        connection.close()
+
+    assert foreign_keys == 1
+    assert journal_mode.lower() == "wal"
+
+
+def test_foreign_key_constraints_are_enforced(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    connection = database.connect()
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            insert_workorder(connection, group_id=999)
+    finally:
+        connection.close()
+
+
+def test_workorder_numbers_are_unique_within_a_group(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    connection = database.connect()
+    try:
+        group_id = insert_group(connection)
+        insert_workorder(connection, group_id, number=1)
+        with pytest.raises(sqlite3.IntegrityError):
+            insert_workorder(connection, group_id, number=1, public_id="A-2")
+    finally:
+        connection.close()
+
+
+def test_history_is_append_only(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    connection = database.connect()
+    try:
+        group_id = insert_group(connection)
+        workorder_id = insert_workorder(connection, group_id)
+        connection.execute(
+            """
+            INSERT INTO workorder_history (
+                workorder_id, sequence, action, changes_json, created_at
+            ) VALUES (?, 1, 'created', '{}', '2026-12-02T00:00:00Z')
+            """,
+            (workorder_id,),
+        )
+
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            connection.execute('UPDATE workorder_history SET changes_json = \'{"status": "done"}\'')
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            connection.execute("DELETE FROM workorder_history")
+    finally:
+        connection.close()
+
+
+def test_observations_cannot_be_deleted(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    connection = database.connect()
+    try:
+        group_id = insert_group(connection)
+        workorder_id = insert_workorder(connection, group_id)
+        connection.execute(
+            """
+            INSERT INTO observations (
+                workorder_id, observation, created_at, updated_at
+            ) VALUES (?, ?, ?, ?)
+            """,
+            (
+                workorder_id,
+                "Reuse the parser helper.",
+                "2026-12-02T00:00:00Z",
+                "2026-12-02T00:00:00Z",
+            ),
+        )
+
+        with pytest.raises(sqlite3.IntegrityError, match="cannot be deleted"):
+            connection.execute("DELETE FROM observations")
+    finally:
+        connection.close()
+
+
+def test_observation_cannot_reference_itself(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    connection = database.connect()
+    try:
+        group_id = insert_group(connection)
+        workorder_id = insert_workorder(connection, group_id)
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                """
+                INSERT INTO observations (
+                    workorder_id, related_workorder_id, observation,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    workorder_id,
+                    workorder_id,
+                    "Self reference",
+                    "2026-12-02T00:00:00Z",
+                    "2026-12-02T00:00:00Z",
+                ),
+            )
+    finally:
+        connection.close()
+
+
+def test_history_requires_valid_json(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    connection = database.connect()
+    try:
+        group_id = insert_group(connection)
+        workorder_id = insert_workorder(connection, group_id)
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                """
+                INSERT INTO workorder_history (
+                    workorder_id, sequence, action, changes_json, created_at
+                ) VALUES (?, 1, 'created', 'not json', '2026-12-02T00:00:00Z')
+                """,
+                (workorder_id,),
+            )
+    finally:
+        connection.close()
+
+
+def test_default_database_path_is_project_local(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+
+    assert default_database_path(project) == project / ".agents" / "workorders.sqlite"
+
+
+def test_sqlite_backup_preserves_schema_and_data(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    source = database.connect()
+    try:
+        group_id = insert_group(source)
+        insert_workorder(source, group_id)
+        backup_path = tmp_path / "backup.sqlite"
+        backup = sqlite3.connect(backup_path)
+        try:
+            source.backup(backup)
+        finally:
+            backup.close()
+    finally:
+        source.close()
+
+    backup = sqlite3.connect(backup_path)
+    try:
+        assert backup.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert backup.execute("SELECT COUNT(*) FROM groups").fetchone()[0] == 1
+        assert backup.execute("SELECT COUNT(*) FROM workorders").fetchone()[0] == 1
+        assert backup.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        backup.close()
