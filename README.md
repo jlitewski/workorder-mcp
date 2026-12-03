@@ -65,7 +65,7 @@ project a separate database.
 Option 1: point OpenCode at this repository's existing virtual environment:
 
 ```text
-/home/jacobl/code/workorder-mcp/.venv/bin/workorder-mcp
+~/workorder-mcp/.venv/bin/workorder-mcp
 ```
 
 Option 2: install the built wheel into a stable per-user environment:
@@ -73,7 +73,7 @@ Option 2: install the built wheel into a stable per-user environment:
 ```bash
 python -m venv ~/.local/share/workorder-mcp/venv
 ~/.local/share/workorder-mcp/venv/bin/python -m pip install \
-  /home/jacobl/code/workorder-mcp/dist/workorder_mcp-0.1.0-py3-none-any.whl
+  ~/workorder-mcp/dist/workorder_mcp-0.1.0-py3-none-any.whl
 mkdir -p ~/.local/bin
 ln -sf ~/.local/share/workorder-mcp/venv/bin/workorder-mcp \
   ~/.local/bin/workorder-mcp
