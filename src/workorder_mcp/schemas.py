@@ -14,6 +14,9 @@ class GroupSummaryResult(BaseModel):
     shorthand: str = Field(description="Generated shorthand such as A or AA.")
     brief: str = Field(description="Short group brief.")
     has_description: bool = Field(description="Whether a long description is available.")
+    archived_at: str | None = Field(
+        description="Archive timestamp, or null when active.",
+    )
 
 
 class CreateGroupResult(BaseModel):
@@ -38,8 +41,75 @@ class WorkorderSummaryResult(BaseModel):
     brief: str
     kind: WorkorderKind
     status: WorkorderStatus
+    priority: int | None
     updated_at: str
+    closed_at: str | None
+    archived_at: str | None
     observation_count: int
+    tags: list[str]
+
+
+class WorkorderInput(BaseModel):
+    title: str = Field(
+        description="Short workorder title.",
+        min_length=1,
+        max_length=200,
+    )
+    brief: str = Field(
+        description="Short task summary.",
+        min_length=1,
+        max_length=500,
+    )
+    description: str | None = Field(
+        default=None,
+        description="Optional long task details.",
+        max_length=100_000,
+    )
+    kind: WorkorderKind = Field(
+        default=WorkorderKind.TASK,
+        description="Workorder category.",
+    )
+    status: WorkorderStatus = Field(
+        default=WorkorderStatus.OPEN,
+        description="Initial lifecycle state.",
+    )
+    priority: int | None = Field(
+        default=None,
+        description="Optional scheduling priority; lower values sort first.",
+        ge=0,
+    )
+    blocked_by: list[str] = Field(
+        default_factory=list,
+        description="Existing workorders that must finish before this one.",
+    )
+    relates_to: list[str] = Field(
+        default_factory=list,
+        description="Existing workorders with a non-blocking relation.",
+    )
+    tags: list[str] = Field(
+        default_factory=list,
+        description="Cross-cutting labels such as docs, hook, or ctest.",
+    )
+
+
+class WorkorderLinkResult(BaseModel):
+    workorder_id: str = Field(description="Public ID of the linked workorder.")
+    status: WorkorderStatus
+
+
+class WorkorderLinksResult(BaseModel):
+    blocks: list[WorkorderLinkResult] = Field(
+        description="Workorders that this one blocks.",
+    )
+    blocked_by: list[WorkorderLinkResult] = Field(
+        description="Workorders that block this one.",
+    )
+    relates: list[WorkorderLinkResult] = Field(
+        description="Workorders with a non-blocking relation.",
+    )
+    is_blocked: bool = Field(
+        description="Whether any blocked_by workorder is not done or cancelled.",
+    )
 
 
 class WorkorderResult(BaseModel):
@@ -51,9 +121,21 @@ class WorkorderResult(BaseModel):
     description: str
     kind: WorkorderKind
     status: WorkorderStatus
+    priority: int | None
     created_at: str
     updated_at: str
+    closed_at: str | None
+    archived_at: str | None
     observation_count: int
+    tags: list[str]
+    links: WorkorderLinksResult
+
+
+class WorkorderBatchResult(BaseModel):
+    items: list[WorkorderSummaryResult] = Field(
+        description="Created workorders in input order.",
+    )
+    count: int = Field(description="Number of workorders created.")
 
 
 class WorkorderPageResult(BaseModel):

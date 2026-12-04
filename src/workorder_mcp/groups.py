@@ -10,7 +10,13 @@ from workorder_mcp.db import Database
 from workorder_mcp.errors import ConflictError, NotFoundError
 from workorder_mcp.models import Group, GroupPage
 from workorder_mcp.shorthand import index_to_shorthand
-from workorder_mcp.validation import optional_text, page_limit, page_offset, required_text
+from workorder_mcp.validation import (
+    optional_search_query,
+    optional_text,
+    page_limit,
+    page_offset,
+    required_text,
+)
 
 MAX_GROUP_NAME_LENGTH = 100
 MAX_GROUP_BRIEF_LENGTH = 500
@@ -19,7 +25,7 @@ DEFAULT_GROUP_PAGE_SIZE = 50
 MAX_GROUP_PAGE_SIZE = 100
 
 _GROUP_COLUMNS = """
-    id, name, shorthand, brief, description, created_at
+    id, name, shorthand, brief, description, created_at, archived_at
 """
 
 
@@ -63,8 +69,8 @@ class GroupRepository:
                     """
                     INSERT INTO groups (
                         name, name_key, shorthand, shorthand_index, brief,
-                        description, next_workorder_number, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                        description, next_workorder_number, created_at, archived_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, NULL)
                     """,
                     (
                         normalized_name,
@@ -95,6 +101,7 @@ class GroupRepository:
             brief=normalized_brief,
             description=normalized_description,
             created_at=created_at,
+            archived_at=None,
         )
 
     def get_group(self, name_or_shorthand: str) -> Group:
@@ -135,28 +142,185 @@ class GroupRepository:
 
         return self.get_group(name_or_shorthand).description
 
-    def list_groups(
+    def update_group(
         self,
+        name_or_shorthand: str,
         *,
-        limit: int = DEFAULT_GROUP_PAGE_SIZE,
-        offset: int = 0,
-    ) -> GroupPage:
-        """List groups in shorthand order."""
+        name: str | None = None,
+        brief: str | None = None,
+        description: str | None = None,
+    ) -> Group:
+        """Update group fields.
 
-        limit = page_limit(limit, MAX_GROUP_PAGE_SIZE)
-        offset = page_offset(offset)
+        Omit a field to leave it unchanged. Pass an empty string as
+        *description* to clear the description.
+        """
+
+        identifier = required_text(
+            "name or shorthand",
+            name_or_shorthand,
+            MAX_GROUP_NAME_LENGTH,
+        )
+        normalized_name = (
+            required_text("name", name, MAX_GROUP_NAME_LENGTH) if name is not None else None
+        )
+        normalized_brief = (
+            required_text("brief", brief, MAX_GROUP_BRIEF_LENGTH) if brief is not None else None
+        )
+        normalized_description = (
+            optional_text("description", description, MAX_GROUP_DESCRIPTION_LENGTH)
+            if description is not None
+            else None
+        )
 
         connection = self._database.connect()
         try:
-            total = int(connection.execute("SELECT COUNT(*) FROM groups").fetchone()[0])
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT id, shorthand FROM groups WHERE name_key = ? OR shorthand = ?",
+                    (identifier.casefold(), identifier.upper()),
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(
+                        f"Group '{identifier}' was not found. "
+                        "Use listGroups to see available groups."
+                    )
+
+                group_id = int(row["id"])
+                assignments: list[str] = []
+                values: list[object] = []
+                if normalized_name is not None:
+                    name_key = normalized_name.casefold()
+                    self._ensure_name_available(
+                        connection,
+                        normalized_name,
+                        name_key,
+                        exclude_id=group_id,
+                    )
+                    assignments.extend(["name = ?", "name_key = ?"])
+                    values.extend([normalized_name, name_key])
+                if normalized_brief is not None:
+                    assignments.append("brief = ?")
+                    values.append(normalized_brief)
+                if normalized_description is not None:
+                    assignments.append("description = ?")
+                    values.append(normalized_description)
+
+                if assignments:
+                    connection.execute(
+                        f"UPDATE groups SET {', '.join(assignments)} WHERE id = ?",
+                        (*values, group_id),
+                    )
+                connection.commit()
+                shorthand = str(row["shorthand"])
+            except sqlite3.IntegrityError as exc:
+                connection.rollback()
+                raise ConflictError(
+                    f"Could not update group '{identifier}': {exc}"
+                ) from exc
+            except Exception:
+                connection.rollback()
+                raise
+        finally:
+            connection.close()
+
+        return self.get_group(shorthand)
+
+    def set_group_archived(
+        self,
+        name_or_shorthand: str,
+        archived: bool,
+    ) -> Group:
+        """Archive or restore a group without deleting its workorders."""
+
+        identifier = required_text(
+            "name or shorthand",
+            name_or_shorthand,
+            MAX_GROUP_NAME_LENGTH,
+        )
+        connection = self._database.connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT id, shorthand, archived_at FROM groups "
+                    "WHERE name_key = ? OR shorthand = ?",
+                    (identifier.casefold(), identifier.upper()),
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(
+                        f"Group '{identifier}' was not found. "
+                        "Use listGroups to see available groups."
+                    )
+                current = row["archived_at"]
+                if (current is not None) != archived:
+                    connection.execute(
+                        "UPDATE groups SET archived_at = ? WHERE id = ?",
+                        (self._clock() if archived else None, int(row["id"])),
+                    )
+                connection.commit()
+                shorthand = str(row["shorthand"])
+            except Exception:
+                connection.rollback()
+                raise
+        finally:
+            connection.close()
+
+        return self.get_group(shorthand)
+
+    def list_groups(
+        self,
+        *,
+        query: str | None = None,
+        include_archived: bool = False,
+        limit: int = DEFAULT_GROUP_PAGE_SIZE,
+        offset: int = 0,
+    ) -> GroupPage:
+        """List groups in shorthand order.
+
+        *query* is a case-insensitive ASCII substring match against name,
+        brief, and description. Archived groups are excluded unless
+        *include_archived* is true.
+        """
+
+        limit = page_limit(limit, MAX_GROUP_PAGE_SIZE)
+        offset = page_offset(offset)
+        query_value = optional_search_query(query)
+
+        clauses: list[str] = []
+        parameters: list[object] = []
+        if not include_archived:
+            clauses.append("archived_at IS NULL")
+        if query_value is not None:
+            pattern = query_value.lower()
+            clauses.append(
+                "("
+                "instr(lower(name), ?) > 0 "
+                "OR instr(lower(brief), ?) > 0 "
+                "OR instr(lower(description), ?) > 0"
+                ")"
+            )
+            parameters.extend([pattern, pattern, pattern])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        connection = self._database.connect()
+        try:
+            total = int(
+                connection.execute(
+                    f"SELECT COUNT(*) FROM groups {where_sql}",
+                    parameters,
+                ).fetchone()[0]
+            )
             rows = connection.execute(
                 f"""
                 SELECT {_GROUP_COLUMNS}
                 FROM groups
+                {where_sql}
                 ORDER BY shorthand_index ASC
                 LIMIT ? OFFSET ?
                 """,
-                (limit, offset),
+                (*parameters, limit, offset),
             ).fetchall()
         finally:
             connection.close()
@@ -177,17 +341,31 @@ class GroupRepository:
         connection: sqlite3.Connection,
         name: str,
         name_key: str,
+        *,
+        exclude_id: int | None = None,
     ) -> None:
-        if connection.execute(
-            "SELECT 1 FROM groups WHERE name_key = ?",
-            (name_key,),
-        ).fetchone():
-            raise ConflictError(f"A group named '{name}' already exists.")
+        if exclude_id is None:
+            name_taken = connection.execute(
+                "SELECT 1 FROM groups WHERE name_key = ?",
+                (name_key,),
+            ).fetchone()
+            shorthand_taken = connection.execute(
+                "SELECT 1 FROM groups WHERE shorthand = ?",
+                (name.upper(),),
+            ).fetchone()
+        else:
+            name_taken = connection.execute(
+                "SELECT 1 FROM groups WHERE name_key = ? AND id <> ?",
+                (name_key, exclude_id),
+            ).fetchone()
+            shorthand_taken = connection.execute(
+                "SELECT 1 FROM groups WHERE shorthand = ? AND id <> ?",
+                (name.upper(), exclude_id),
+            ).fetchone()
 
-        if connection.execute(
-            "SELECT 1 FROM groups WHERE shorthand = ?",
-            (name.upper(),),
-        ).fetchone():
+        if name_taken:
+            raise ConflictError(f"A group named '{name}' already exists.")
+        if shorthand_taken:
             raise ConflictError(f"The group name '{name}' is reserved by an existing shorthand.")
 
 
@@ -217,4 +395,5 @@ def _row_to_group(row: sqlite3.Row) -> Group:
         brief=str(row["brief"]),
         description=str(row["description"]),
         created_at=str(row["created_at"]),
+        archived_at=str(row["archived_at"]) if row["archived_at"] is not None else None,
     )

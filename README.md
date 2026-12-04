@@ -27,6 +27,12 @@ projects.
 - Per-group workorder IDs such as `A-1`, `A-2`, and `B-1`
 - Workorder kinds: `feature`, `bug`, `task`, `chore`
 - Workorder statuses: `open`, `in_progress`, `blocked`, `done`, `cancelled`
+- Integer `priority`, free-form `tags`, and configurable list ordering
+- Case-insensitive text search over titles, briefs, and descriptions
+- Typed `blocked_by`, `blocks`, and `relates` links between workorders
+- `closed_at` timestamps and closed-date filtering
+- Atomic batch creation and "complete with evidence" operations
+- Reversible group and workorder archiving; no destructive deletes
 - Compact list responses with separately retrievable long descriptions
 - Append-only workorder history enforced by SQLite triggers
 - Editable observations with optional cross-workorder links
@@ -144,15 +150,141 @@ workorder-mcp --db /path/to/workorders.sqlite
 | `createGroup` | Create a group and return its generated shorthand |
 | `getGroupBrief` | Return only a group's brief |
 | `getGroupDesc` | Return a group's long description, or `""` |
-| `listGroups` | List compact group summaries |
+| `listGroups` | List compact group summaries, searchable and archive-aware |
+| `updateGroup` | Correct a group's name, brief, or description |
+| `archiveGroup` | Archive or restore a group and hide its workorders from default lists |
 | `createWorkorder` | Create a workorder with a group-number ID |
-| `getWorkorder` | Return full workorder details |
-| `listWorkorders` | List compact summaries, filterable by group, status, and kind |
-| `updateWorkorder` | Update fields and append history |
+| `createWorkorders` | Create a batch atomically, returning IDs in input order |
+| `getWorkorder` | Return full workorder details, including links and tags |
+| `listWorkorders` | List compact summaries with filters, search, tags, and sorting |
+| `updateWorkorder` | Update fields, priority, tags, and links; append history |
+| `completeWorkorder` | Set `done` and optionally record evidence in one transaction |
+| `archiveWorkorder` | Archive or restore a workorder |
 | `getWorkorderHistory` | Return immutable history, newest first |
 | `addObservation` | Attach durable context to a workorder |
 | `updateObservation` | Edit observation text or its related-workorder link |
 | `listObservations` | List observations chronologically |
+
+Mutation tools (`createWorkorder`, `createWorkorders`, `updateWorkorder`,
+`completeWorkorder`, `updateGroup`, `archiveGroup`, `archiveWorkorder`) return
+the compact summary shape. Descriptions are only returned by `getWorkorder` and
+`getGroupDesc`, which keeps create/update payloads bounded even for 100 KB
+descriptions.
+
+### Batch creation
+
+`createWorkorders` creates a whole import in one transaction:
+
+```text
+createWorkorders(
+  group="A",
+  items=[
+    {"title": "Define the file-set contract", "brief": "...", "kind": "bug"},
+    {"title": "Decouple the hook", "brief": "...", "kind": "bug"}
+  ]
+)
+```
+
+Either every item is created or none is. IDs are assigned contiguously in input
+order, and a failed batch consumes no numbers. Duplicate entries are allowed;
+they become separate workorders. A batch accepts at most 100 items.
+
+### Priority, sorting, and filters
+
+`priority` is an optional non-negative integer where lower values sort sooner.
+`updateWorkorder` changes it; `clear_priority=true` removes it.
+
+`listWorkorders` accepts `sort`:
+
+| `sort` | Order |
+| --- | --- |
+| `updated` | Newest activity first (default; feed order) |
+| `id` | Creation order (`A-1`, `A-2`, ...) |
+| `priority` | Lower priority first, unprioritized last, then creation order |
+
+The default is activity order, not backlog order. Use `sort="priority"` for a
+planned queue.
+
+Other filters are `group`, `status`, `kind`, `query`, `tags`,
+`closed_after`, `closed_before`, and `include_archived`.
+
+### Text search
+
+`query` performs a case-insensitive ASCII substring match over `title`, `brief`,
+and `description`. `listGroups` searches group name, brief, and description.
+Observations are not searched. Empty queries are ignored.
+
+### Dependencies and blockers
+
+Workorders can declare typed links:
+
+```text
+createWorkorder(
+  group="A",
+  title="Decouple the hook",
+  brief="...",
+  blocked_by=["A-1"],
+  relates_to=["A-6"]
+)
+```
+
+`blocked_by` targets must already exist. `getWorkorder` returns `links.blocks`,
+`links.blocked_by`, and `links.relates`, each with the linked workorder's current
+status. `links.is_blocked` is true only when at least one blocker is not `done`
+or `cancelled`. Archived workorders remain linked and still count as blockers
+until their status is closed; unarchive them or close them to clear the
+dependency. `relates` links are symmetric. On update, `blocked_by` and
+`relates_to` replace the existing set; pass `[]` to clear.
+
+Batch items may link only to workorders that already exist, including earlier
+items in the same batch. Forward references within one batch are rejected
+because the later workorder has no ID yet.
+
+### Completion and closed dates
+
+`completeWorkorder` sets `done` and appends an observation atomically:
+
+```text
+completeWorkorder(
+  workorder_id="A-5",
+  observation="Verified against clang-format 23.1.5."
+)
+```
+
+The observation is optional. A direct `updateWorkorder(status="done")` is still
+allowed for workorders that need no note. Completing an already-done or
+cancelled workorder is rejected.
+
+`closed_at` is set when a workorder becomes `done` or `cancelled`, and cleared
+when it is reopened. `listWorkorders` accepts inclusive `closed_after` and
+`closed_before` ISO 8601 bounds.
+
+### Archiving
+
+`archiveWorkorder` and `archiveGroup` set an `archived_at` timestamp. Archived
+items keep their IDs, history, observations, and links. They are excluded from
+default `listGroups` and `listWorkorders` results but remain retrievable by ID.
+Pass `archived=false` to restore, or `include_archived=true` to list them. The
+server never hard-deletes groups or workorders.
+
+### Tags
+
+`tags` are optional cross-cutting labels such as `docs`, `hook`, or `ctest`.
+Tags are trimmed, case-folded, deduplicated, and sorted. Control characters are
+rejected. `listWorkorders` with `tags=["docs", "hook"]` matches workorders
+carrying every listed tag. On update, `tags` replaces the existing set; pass
+`[]` to clear.
+
+### Upgrading
+
+Schema changes run automatically on startup and preserve existing data. A
+version 1 database migrates in place to the current schema; the `.agents`
+directory is also given a `.gitignore` containing `*` if one does not exist.
+Back up the database before upgrading a shared project.
+
+Version 0.2.0 changes mutation responses to compact summaries. Call
+`getWorkorder` or `getGroupDesc` when long text is needed, and expect the new
+`priority`, `tags`, `links`, `closed_at`, and `archived_at` fields in results.
 
 ### Group shorthands
 
@@ -181,7 +313,9 @@ B-1
 
 History is append-only and enforced with SQLite triggers. Updates record only
 the fields that changed. Observation events record the observation ID and
-changed field names without duplicating observation text.
+changed field names without duplicating observation text. Values longer than
+200 characters are stored as `{truncated, length, sha256}` fingerprints, so
+history stays bounded and still proves that a field changed.
 
 ### Observations
 
@@ -210,6 +344,10 @@ existing link.
 | Workorder brief | 500 characters |
 | Workorder description | 100,000 characters |
 | Observation | 20,000 characters |
+| Tag | 50 characters |
+| Tags per workorder | 20 |
+| Links per workorder | 100 |
+| Batch size | 100 workorders |
 | Page size | 100 items maximum |
 
 Text fields reject NUL characters. IDs and pagination offsets are bounded to

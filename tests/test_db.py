@@ -6,8 +6,10 @@ from pathlib import Path
 import pytest
 
 from workorder_mcp.db import (
+    BASE_SCHEMA_VERSION,
     REQUIRED_TABLES,
     REQUIRED_TRIGGERS,
+    SCHEMA_STATEMENTS,
     SCHEMA_VERSION,
     Database,
     default_database_path,
@@ -94,6 +96,35 @@ def test_initialize_sets_schema_version_and_objects(tmp_path: Path) -> None:
     assert triggers >= REQUIRED_TRIGGERS
 
 
+def test_initialize_ignores_the_agents_directory_in_git(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+
+    gitignore = database.path.parent / ".gitignore"
+
+    assert gitignore.read_text(encoding="utf-8") == "*\n"
+
+
+def test_initialize_preserves_existing_agents_gitignore(tmp_path: Path) -> None:
+    agents = tmp_path / "project" / ".agents"
+    agents.mkdir(parents=True)
+    gitignore = agents / ".gitignore"
+    gitignore.write_text("!keep-me\n", encoding="utf-8")
+
+    database = Database(agents / "workorders.sqlite")
+    database.initialize()
+
+    assert gitignore.read_text(encoding="utf-8") == "!keep-me\n"
+
+
+def test_initialize_does_not_add_gitignore_outside_agents(tmp_path: Path) -> None:
+    directory = tmp_path / "custom"
+    database = Database(directory / "workorders.sqlite")
+
+    database.initialize()
+
+    assert not (directory / ".gitignore").exists()
+
+
 def test_initialize_is_idempotent(tmp_path: Path) -> None:
     database = make_database(tmp_path)
     database.initialize()
@@ -115,6 +146,158 @@ def test_newer_schema_version_is_rejected(tmp_path: Path) -> None:
     database = Database(path)
     with pytest.raises(SchemaVersionError, match="uses schema version"):
         database.initialize()
+
+
+def test_base_schema_database_is_migrated_without_losing_data(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.sqlite"
+    connection = sqlite3.connect(path)
+    try:
+        for statement in SCHEMA_STATEMENTS:
+            connection.execute(statement)
+        connection.execute(f"PRAGMA user_version = {BASE_SCHEMA_VERSION}")
+        group_id = insert_group(connection)
+        insert_workorder(connection, group_id)
+        connection.commit()
+    finally:
+        connection.close()
+
+    database = Database(path)
+    database.initialize()
+
+    connection = database.connect()
+    try:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(workorders)")
+        }
+        workorder = connection.execute(
+            "SELECT public_id, priority FROM workorders"
+        ).fetchone()
+        tables = {
+            row["name"]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+    finally:
+        connection.close()
+
+    assert version == SCHEMA_VERSION
+    assert "priority" in columns
+    assert "workorder_links" in tables
+    assert "workorder_tags" in tables
+    assert workorder["public_id"] == "A-1"
+    assert workorder["priority"] is None
+
+
+def test_migration_backfills_closed_at_from_history(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.sqlite"
+    connection = sqlite3.connect(path)
+    try:
+        for statement in SCHEMA_STATEMENTS:
+            connection.execute(statement)
+        connection.execute(f"PRAGMA user_version = {BASE_SCHEMA_VERSION}")
+        group_id = insert_group(connection)
+        workorder_id = insert_workorder(connection, group_id)
+        connection.execute(
+            "UPDATE workorders SET status = 'done', "
+            "updated_at = '2026-12-02T13:00:00Z' WHERE id = ?",
+            (workorder_id,),
+        )
+        connection.execute(
+            """
+            INSERT INTO workorder_history (
+                workorder_id, sequence, action, changes_json, created_at
+            ) VALUES (?, 1, 'updated', ?, '2026-12-02T12:30:00Z')
+            """,
+            (workorder_id, '{"status":{"from":"open","to":"done"}}'),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    Database(path).initialize()
+
+    connection = sqlite3.connect(path)
+    try:
+        closed_at = connection.execute(
+            "SELECT closed_at FROM workorders WHERE id = ?",
+            (workorder_id,),
+        ).fetchone()[0]
+    finally:
+        connection.close()
+
+    assert closed_at == "2026-12-02T12:30:00Z"
+
+
+def test_migration_backfills_closed_at_from_updated_at_without_history(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "legacy.sqlite"
+    connection = sqlite3.connect(path)
+    try:
+        for statement in SCHEMA_STATEMENTS:
+            connection.execute(statement)
+        connection.execute(f"PRAGMA user_version = {BASE_SCHEMA_VERSION}")
+        group_id = insert_group(connection)
+        workorder_id = insert_workorder(connection, group_id)
+        connection.execute(
+            "UPDATE workorders SET status = 'cancelled', "
+            "updated_at = '2026-12-02T13:00:00Z' WHERE id = ?",
+            (workorder_id,),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    Database(path).initialize()
+
+    connection = sqlite3.connect(path)
+    try:
+        closed_at = connection.execute(
+            "SELECT closed_at FROM workorders WHERE id = ?",
+            (workorder_id,),
+        ).fetchone()[0]
+    finally:
+        connection.close()
+
+    assert closed_at == "2026-12-02T13:00:00Z"
+
+
+def test_migrated_database_is_idempotent(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.sqlite"
+    connection = sqlite3.connect(path)
+    try:
+        for statement in SCHEMA_STATEMENTS:
+            connection.execute(statement)
+        connection.execute(f"PRAGMA user_version = {BASE_SCHEMA_VERSION}")
+        connection.commit()
+    finally:
+        connection.close()
+
+    database = Database(path)
+    database.initialize()
+    database.initialize()
+
+    connection = database.connect()
+    try:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    finally:
+        connection.close()
+
+
+def test_priority_check_constraint_is_enforced(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    connection = database.connect()
+    try:
+        group_id = insert_group(connection)
+        workorder_id = insert_workorder(connection, group_id)
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "UPDATE workorders SET priority = -1 WHERE id = ?",
+                (workorder_id,),
+            )
+    finally:
+        connection.close()
 
 
 def test_unversioned_tables_are_rejected(tmp_path: Path) -> None:

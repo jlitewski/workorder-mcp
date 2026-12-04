@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 from pathlib import Path
 
 from workorder_mcp.config import AGENTS_DIRECTORY
 from workorder_mcp.errors import DatabaseError, SchemaVersionError
 
-SCHEMA_VERSION = 1
+BASE_SCHEMA_VERSION = 1
+SCHEMA_VERSION = 6
 
 REQUIRED_TABLES = frozenset(
     {
@@ -16,6 +18,8 @@ REQUIRED_TABLES = frozenset(
         "workorders",
         "workorder_history",
         "observations",
+        "workorder_links",
+        "workorder_tags",
     }
 )
 
@@ -131,6 +135,99 @@ SCHEMA_STATEMENTS = (
     """,
 )
 
+# Each entry upgrades a database to the version in its key. Statements run in
+# order inside one transaction, and the version is written only on success.
+MIGRATIONS: dict[int, tuple[str, ...]] = {
+    2: (
+        """
+        ALTER TABLE workorders
+        ADD COLUMN priority INTEGER CHECK (priority IS NULL OR priority >= 0)
+        """,
+        """
+        CREATE INDEX idx_workorders_priority
+        ON workorders(priority ASC, id ASC)
+        """,
+    ),
+    3: (
+        """
+        CREATE TABLE workorder_links (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            from_workorder_id INTEGER NOT NULL
+                REFERENCES workorders(id) ON DELETE CASCADE,
+            to_workorder_id INTEGER NOT NULL
+                REFERENCES workorders(id) ON DELETE CASCADE,
+            link_type TEXT NOT NULL CHECK (link_type IN ('blocks', 'relates')),
+            created_at TEXT NOT NULL,
+            UNIQUE (from_workorder_id, to_workorder_id, link_type),
+            CHECK (from_workorder_id <> to_workorder_id)
+        ) STRICT
+        """,
+        """
+        CREATE INDEX idx_workorder_links_to
+        ON workorder_links(to_workorder_id, link_type)
+        """,
+    ),
+    4: (
+        """
+        ALTER TABLE workorders
+        ADD COLUMN closed_at TEXT
+        """,
+        # Backfill legacy closed workorders from the last status transition so
+        # closed-date filters work immediately after migration.
+        """
+        UPDATE workorders
+        SET closed_at = (
+            SELECT h.created_at
+            FROM workorder_history h
+            WHERE h.workorder_id = workorders.id
+              AND h.action = 'updated'
+              AND json_extract(h.changes_json, '$.status.to') IN ('done', 'cancelled')
+            ORDER BY h.sequence DESC
+            LIMIT 1
+        )
+        WHERE status IN ('done', 'cancelled') AND closed_at IS NULL
+        """,
+        """
+        UPDATE workorders
+        SET closed_at = updated_at
+        WHERE status IN ('done', 'cancelled') AND closed_at IS NULL
+        """,
+        """
+        CREATE INDEX idx_workorders_closed_at
+        ON workorders(closed_at DESC)
+        """,
+    ),
+    5: (
+        """
+        ALTER TABLE groups
+        ADD COLUMN archived_at TEXT
+        """,
+        """
+        ALTER TABLE workorders
+        ADD COLUMN archived_at TEXT
+        """,
+        """
+        CREATE INDEX idx_workorders_archived
+        ON workorders(archived_at)
+        """,
+    ),
+    6: (
+        """
+        CREATE TABLE workorder_tags (
+            workorder_id INTEGER NOT NULL
+                REFERENCES workorders(id) ON DELETE CASCADE,
+            tag TEXT NOT NULL CHECK (length(trim(tag)) > 0),
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (workorder_id, tag)
+        ) STRICT
+        """,
+        """
+        CREATE INDEX idx_workorder_tags_tag
+        ON workorder_tags(tag, workorder_id)
+        """,
+    ),
+}
+
 
 class Database:
     """A project-local SQLite database."""
@@ -177,6 +274,10 @@ class Database:
                 _create_schema(connection)
                 version = _read_schema_version(connection)
 
+            while version < SCHEMA_VERSION:
+                _apply_migration(connection, version + 1)
+                version = _read_schema_version(connection)
+
             if version != SCHEMA_VERSION:
                 raise SchemaVersionError(
                     f"Database at {self.path} has schema version {version}; "
@@ -188,6 +289,8 @@ class Database:
             raise DatabaseError(f"Could not initialize database at {self.path}: {exc}") from exc
         finally:
             connection.close()
+
+        _ensure_agents_gitignore(self.path.parent)
 
 
 def _read_schema_version(connection: sqlite3.Connection) -> int:
@@ -218,7 +321,34 @@ def _create_schema(connection: sqlite3.Connection) -> None:
 
         for statement in SCHEMA_STATEMENTS:
             connection.execute(statement)
-        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        connection.execute(f"PRAGMA user_version = {BASE_SCHEMA_VERSION}")
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+
+
+def _apply_migration(connection: sqlite3.Connection, target: int) -> None:
+    statements = MIGRATIONS.get(target)
+    if statements is None:
+        raise SchemaVersionError(f"No migration is defined for schema version {target}.")
+
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        current = _read_schema_version(connection)
+        if current >= target:
+            # Another process completed this migration while we waited.
+            connection.rollback()
+            return
+        if current != target - 1:
+            raise SchemaVersionError(
+                f"Database at {connection.execute('PRAGMA database_list').fetchone()['file']} "
+                f"has schema version {current}; cannot migrate directly to {target}."
+            )
+
+        for statement in statements:
+            connection.execute(statement)
+        connection.execute(f"PRAGMA user_version = {target}")
         connection.commit()
     except Exception:
         connection.rollback()
@@ -249,6 +379,22 @@ def _verify_schema(connection: sqlite3.Connection) -> None:
             f"Database at {connection.execute('PRAGMA database_list').fetchone()['file']} "
             f"is missing required triggers: {missing}."
         )
+
+
+def _ensure_agents_gitignore(directory: Path) -> None:
+    """Ignore local state in a project's .agents directory.
+
+    Only directories named ``.agents`` are touched, and an existing file is
+    never overwritten. Failure to write is not fatal to the database.
+    """
+
+    if directory.name != AGENTS_DIRECTORY:
+        return
+    gitignore = directory / ".gitignore"
+    if gitignore.exists():
+        return
+    with contextlib.suppress(OSError):
+        gitignore.write_text("*\n", encoding="utf-8")
 
 
 def default_database_path(project_root: Path) -> Path:

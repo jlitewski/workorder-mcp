@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
 from workorder_mcp.db import Database
-from workorder_mcp.errors import NotFoundError, ValidationError
+from workorder_mcp.errors import ConflictError, NotFoundError, ValidationError
 from workorder_mcp.groups import GroupRepository
 from workorder_mcp.models import WorkorderKind, WorkorderStatus
-from workorder_mcp.workorders import WorkorderRepository
+from workorder_mcp.workorders import (
+    MAX_WORKORDER_BATCH_SIZE,
+    WorkorderDraft,
+    WorkorderRepository,
+)
 
 
 class CounterClock:
@@ -86,6 +91,107 @@ def test_create_workorder_trims_and_stores_description(
     assert workorder.description == "Longer context"
     assert workorder.kind is WorkorderKind.BUG
     assert workorder.status is WorkorderStatus.IN_PROGRESS
+
+
+def test_create_workorders_allocates_contiguous_ids_in_input_order(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+
+    created = workorders.create_workorders(
+        "Backend",
+        [
+            WorkorderDraft(title=f"Task {number}", brief="Brief")
+            for number in range(1, 4)
+        ],
+    )
+
+    assert [workorder.public_id for workorder in created] == ["A-1", "A-2", "A-3"]
+    assert [workorder.title for workorder in created] == ["Task 1", "Task 2", "Task 3"]
+    assert workorders.create_workorder("Backend", "Task 4", "Brief").public_id == "A-4"
+
+
+def test_create_workorders_applies_priority_tags_and_links(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    blocker = workorders.create_workorder("Backend", "Blocker", "Brief")
+
+    created = workorders.create_workorders(
+        "Backend",
+        [
+            WorkorderDraft(title="First", brief="Brief", priority=2, tags=("Docs",)),
+            WorkorderDraft(
+                title="Second",
+                brief="Brief",
+                blocked_by=(blocker.public_id,),
+                relates_to=(blocker.public_id,),
+            ),
+        ],
+    )
+
+    assert created[0].priority == 2
+    assert created[0].tags == ("docs",)
+    assert [link.workorder_id for link in created[1].links.blocked_by] == ["A-1"]
+    assert [link.workorder_id for link in created[1].links.relates] == ["A-1"]
+
+
+def test_create_workorders_rejects_empty_batch(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+
+    with pytest.raises(ValidationError, match="at least one"):
+        workorders.create_workorders("Backend", [])
+
+
+def test_create_workorders_rejects_oversized_batch(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    drafts = [
+        WorkorderDraft(title=f"Task {number}", brief="Brief")
+        for number in range(MAX_WORKORDER_BATCH_SIZE + 1)
+    ]
+
+    with pytest.raises(ValidationError, match="at most"):
+        workorders.create_workorders("Backend", drafts)
+
+
+def test_create_workorders_is_all_or_nothing_and_consumes_no_numbers(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+
+    with pytest.raises(ValidationError, match=r"items\[1\]\.kind"):
+        workorders.create_workorders(
+            "Backend",
+            [
+                WorkorderDraft(title="Valid", brief="Brief"),
+                WorkorderDraft(title="Invalid", brief="Brief", kind="nonsense"),
+            ],
+        )
+
+    assert workorders.list_workorders().total == 0
+    assert workorders.create_workorder("Backend", "First real task", "Brief").public_id == "A-1"
+
+
+def test_create_workorders_allows_duplicate_entries(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    duplicate = WorkorderDraft(title="Same task", brief="Same brief")
+
+    created = workorders.create_workorders("Backend", [duplicate, duplicate])
+
+    assert [workorder.public_id for workorder in created] == ["A-1", "A-2"]
+    assert [workorder.title for workorder in created] == ["Same task", "Same task"]
 
 
 def test_create_workorder_requires_existing_group(
@@ -175,6 +281,144 @@ def test_list_workorders_filters_and_orders_by_activity(
         third.public_id,
         first.public_id,
     ]
+
+
+def test_priority_is_stored_and_returned(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+
+    first = workorders.create_workorder("Backend", "First", "Brief", priority=2)
+    second = workorders.create_workorder("Backend", "Second", "Brief", priority=0)
+
+    assert first.priority == 2
+    assert second.priority == 0
+    assert [item.priority for item in workorders.list_workorders(sort="id").items] == [2, 0]
+
+
+def test_update_priority_and_clear_it(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Title", "Brief", priority=3)
+
+    updated = workorders.update_workorder(workorder.public_id, priority=1)
+    cleared = workorders.update_workorder(workorder.public_id, priority=None)
+
+    assert updated.priority == 1
+    assert cleared.priority is None
+    history = workorders.get_workorder_history(workorder.public_id)
+    assert history.items[0].changes == {"priority": {"from": 1, "to": None}}
+    assert history.items[1].changes == {"priority": {"from": 3, "to": 1}}
+
+
+def test_update_workorder_omitted_priority_is_unchanged(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Title", "Brief", priority=3)
+
+    updated = workorders.update_workorder(workorder.public_id, title="New title")
+
+    assert updated.priority == 3
+    assert "priority" not in workorders.get_workorder_history(workorder.public_id).items[0].changes
+
+
+def test_list_workorders_sorts_by_priority_then_id_with_nulls_last(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorders.create_workorder("Backend", "No priority", "Brief")
+    workorders.create_workorder("Backend", "Third", "Brief", priority=2)
+    workorders.create_workorder("Backend", "First", "Brief", priority=1)
+    workorders.create_workorder("Backend", "Also first", "Brief", priority=1)
+
+    assert [item.public_id for item in workorders.list_workorders(sort="priority").items] == [
+        "A-3",
+        "A-4",
+        "A-2",
+        "A-1",
+    ]
+    assert [item.public_id for item in workorders.list_workorders(sort="id").items] == [
+        "A-1",
+        "A-2",
+        "A-3",
+        "A-4",
+    ]
+    assert [item.public_id for item in workorders.list_workorders(sort="updated").items] == [
+        "A-4",
+        "A-3",
+        "A-2",
+        "A-1",
+    ]
+
+
+@pytest.mark.parametrize("priority", [-1, True, "1"])
+def test_priority_rejects_invalid_values(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+    priority: object,
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+
+    with pytest.raises(ValidationError, match="priority"):
+        workorders.create_workorder("Backend", "Title", "Brief", priority=priority)
+
+
+def test_list_workorders_rejects_invalid_sort(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    _, workorders, _ = repositories
+
+    with pytest.raises(ValidationError, match="sort"):
+        workorders.list_workorders(sort="random")
+
+
+def test_list_workorders_searches_title_brief_and_description(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    groups.create_group("Frontend", "Frontend work")
+    target = workorders.create_workorder(
+        "Backend",
+        "Resolve stale rationale",
+        "Format hook",
+        "The for CI rationale is outdated.",
+    )
+    workorders.create_workorder("Frontend", "Unrelated", "Nothing to see")
+
+    assert [item.public_id for item in workorders.list_workorders(query="FOR ci").items] == [
+        target.public_id
+    ]
+    assert [item.public_id for item in workorders.list_workorders(query="stale").items] == [
+        target.public_id
+    ]
+    assert [item.public_id for item in workorders.list_workorders(query="format").items] == [
+        target.public_id
+    ]
+    assert workorders.list_workorders(query="%").total == 0
+    assert workorders.list_workorders(query="   ").total == 2
+    assert workorders.list_workorders(query="missing").total == 0
+
+
+def test_list_workorders_query_combines_with_filters(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    groups.create_group("Frontend", "Frontend work")
+    workorders.create_workorder("Backend", "Shared parser", "Brief", kind="bug")
+    workorders.create_workorder("Frontend", "Shared parser", "Brief", kind="task")
+
+    page = workorders.list_workorders(group="A", kind="bug", query="parser")
+
+    assert [item.public_id for item in page.items] == ["A-1"]
+    assert page.total == 1
 
 
 def test_list_workorders_paginates(
@@ -296,6 +540,470 @@ def test_update_unknown_workorder_raises(
         workorders.update_workorder("A-1", title="Title")
 
 
+def test_blocked_by_is_visible_from_both_workorders(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    blocker = workorders.create_workorder("Backend", "Contract decision", "Brief")
+    blocked = workorders.create_workorder(
+        "Backend",
+        "Depends on contract",
+        "Brief",
+        blocked_by=[blocker.public_id],
+    )
+
+    assert [link.workorder_id for link in blocked.links.blocked_by] == ["A-1"]
+    assert [link.status for link in blocked.links.blocked_by] == [WorkorderStatus.OPEN]
+    assert blocked.links.is_blocked is True
+    refreshed_blocker = workorders.get_workorder(blocker.public_id)
+    assert [link.workorder_id for link in refreshed_blocker.links.blocks] == ["A-2"]
+    assert refreshed_blocker.links.blocked_by == ()
+
+    fetched = workorders.get_workorder("A-2")
+    assert [link.workorder_id for link in fetched.links.blocked_by] == ["A-1"]
+
+
+def test_completed_blocker_no_longer_blocks(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    blocker = workorders.create_workorder("Backend", "Contract decision", "Brief")
+    blocked = workorders.create_workorder(
+        "Backend",
+        "Depends on contract",
+        "Brief",
+        blocked_by=[blocker.public_id],
+    )
+
+    workorders.complete_workorder(blocker.public_id)
+
+    refreshed = workorders.get_workorder(blocked.public_id)
+    assert [link.workorder_id for link in refreshed.links.blocked_by] == ["A-1"]
+    assert refreshed.links.blocked_by[0].status is WorkorderStatus.DONE
+    assert refreshed.links.is_blocked is False
+
+
+def test_related_links_are_symmetric(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    first = workorders.create_workorder("Backend", "First", "Brief")
+    second = workorders.create_workorder(
+        "Backend",
+        "Second",
+        "Brief",
+        relates_to=[first.public_id],
+    )
+
+    assert [link.workorder_id for link in second.links.relates] == ["A-1"]
+    assert [
+        link.workorder_id for link in workorders.get_workorder(first.public_id).links.relates
+    ] == ["A-2"]
+
+    workorders.update_workorder(second.public_id, relates_to=[])
+
+    assert workorders.get_workorder(first.public_id).links.relates == ()
+    assert workorders.get_workorder(second.public_id).links.relates == ()
+
+
+def test_update_replaces_links_and_records_history(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    first = workorders.create_workorder("Backend", "First", "Brief")
+    second = workorders.create_workorder("Backend", "Second", "Brief")
+    target = workorders.create_workorder("Backend", "Target", "Brief")
+
+    updated = workorders.update_workorder(
+        target.public_id,
+        blocked_by=[second.public_id, first.public_id],
+    )
+    cleared = workorders.update_workorder(target.public_id, blocked_by=[])
+
+    assert [link.workorder_id for link in updated.links.blocked_by] == ["A-1", "A-2"]
+    assert cleared.links.blocked_by == ()
+    history = workorders.get_workorder_history(target.public_id)
+    assert history.items[0].changes == {
+        "blocked_by": {"from": ["A-1", "A-2"], "to": []}
+    }
+    assert history.items[1].changes["blocked_by"] == {
+        "from": [],
+        "to": ["A-1", "A-2"],
+    }
+
+
+def test_create_with_missing_link_target_is_rejected(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+
+    with pytest.raises(NotFoundError, match="A-9"):
+        workorders.create_workorder(
+            "Backend",
+            "Title",
+            "Brief",
+            blocked_by=["A-9"],
+        )
+
+    assert workorders.list_workorders().total == 0
+
+
+def test_update_with_missing_link_target_leaves_links_unchanged(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    first = workorders.create_workorder("Backend", "First", "Brief")
+    second = workorders.create_workorder("Backend", "Second", "Brief")
+    target = workorders.create_workorder(
+        "Backend",
+        "Target",
+        "Brief",
+        blocked_by=[first.public_id],
+    )
+
+    with pytest.raises(NotFoundError, match="A-9"):
+        workorders.update_workorder(target.public_id, blocked_by=[second.public_id, "A-9"])
+
+    refreshed = workorders.get_workorder(target.public_id)
+    assert [link.workorder_id for link in refreshed.links.blocked_by] == ["A-1"]
+
+
+def test_link_order_is_stable_across_multi_letter_shorthands(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    for number in range(27):
+        groups.create_group(f"Group {number}", "Brief")
+    z_group = groups.get_group("Group 25").shorthand
+    aa_group = groups.get_group("Group 26").shorthand
+    assert (z_group, aa_group) == ("Z", "AA")
+    z = workorders.create_workorder("Group 25", "Z task", "Brief")
+    aa = workorders.create_workorder("Group 26", "AA task", "Brief")
+    target = workorders.create_workorder("Group 0", "Target", "Brief")
+
+    updated = workorders.update_workorder(
+        target.public_id,
+        blocked_by=[z.public_id, aa.public_id],
+    )
+    assert [link.workorder_id for link in updated.links.blocked_by] == [
+        z.public_id,
+        aa.public_id,
+    ]
+
+    history_before = workorders.get_workorder_history(target.public_id).total
+    workorders.update_workorder(
+        target.public_id,
+        blocked_by=[z.public_id, aa.public_id],
+    )
+    assert workorders.get_workorder_history(target.public_id).total == history_before
+
+
+def test_workorder_cannot_link_to_itself(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Task", "Brief")
+
+    with pytest.raises(ValidationError, match="cannot link to itself"):
+        workorders.update_workorder(
+            workorder.public_id,
+            blocked_by=[workorder.public_id],
+        )
+
+    with pytest.raises(ValidationError, match="cannot link to itself"):
+        workorders.update_workorder(
+            workorder.public_id,
+            relates_to=[workorder.public_id],
+        )
+
+
+def test_link_ids_are_normalized_and_deduplicated(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    blocker = workorders.create_workorder("Backend", "Blocker", "Brief")
+    blocked = workorders.create_workorder(
+        "Backend",
+        "Blocked",
+        "Brief",
+        blocked_by=[blocker.public_id.lower(), blocker.public_id],
+    )
+
+    assert [link.workorder_id for link in blocked.links.blocked_by] == ["A-1"]
+
+
+def test_complete_workorder_records_status_and_evidence(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Verify behavior", "Brief")
+
+    completed = workorders.complete_workorder(
+        workorder.public_id,
+        observation="Verified against clang-format 23.1.5.",
+    )
+
+    assert completed.status is WorkorderStatus.DONE
+    history = workorders.get_workorder_history(workorder.public_id)
+    assert [entry.action for entry in history.items] == [
+        "observation_added",
+        "updated",
+        "created",
+    ]
+    assert history.items[1].changes["status"] == {"from": "open", "to": "done"}
+    assert history.items[1].changes["closed_at"]["to"] == completed.closed_at
+
+
+def test_complete_workorder_without_observation(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Task", "Brief")
+
+    completed = workorders.complete_workorder(workorder.public_id)
+
+    assert completed.status is WorkorderStatus.DONE
+    assert completed.observation_count == 0
+    history = workorders.get_workorder_history(workorder.public_id)
+    assert [entry.action for entry in history.items] == ["updated", "created"]
+
+
+def test_complete_workorder_rolls_back_on_invalid_evidence(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Task", "Brief")
+
+    with pytest.raises(ValidationError, match="own workorder"):
+        workorders.complete_workorder(
+            workorder.public_id,
+            observation="Evidence",
+            related_workorder_id=workorder.public_id,
+        )
+
+    assert workorders.get_workorder(workorder.public_id).status is WorkorderStatus.OPEN
+    assert workorders.get_workorder(workorder.public_id).observation_count == 0
+
+
+def test_complete_workorder_rejects_done_and_cancelled(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    done = workorders.create_workorder("Backend", "Done", "Brief", status="done")
+    cancelled = workorders.create_workorder("Backend", "Cancelled", "Brief", status="cancelled")
+
+    with pytest.raises(ConflictError, match="already done"):
+        workorders.complete_workorder(done.public_id)
+    with pytest.raises(ConflictError, match="cancelled"):
+        workorders.complete_workorder(cancelled.public_id)
+
+
+def test_complete_unknown_workorder_raises(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    _, workorders, _ = repositories
+
+    with pytest.raises(NotFoundError, match="A-1"):
+        workorders.complete_workorder("A-1")
+
+
+def test_tags_are_normalized_and_returned(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder(
+        "Backend",
+        "Task",
+        "Brief",
+        tags=["Docs", " hook ", "docs"],
+    )
+
+    assert workorder.tags == ("docs", "hook")
+    assert workorders.get_workorder(workorder.public_id).tags == ("docs", "hook")
+    assert workorders.list_workorders().items[0].tags == ("docs", "hook")
+
+
+def test_tags_can_be_replaced_and_cleared(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder(
+        "Backend",
+        "Task",
+        "Brief",
+        tags=["docs"],
+    )
+
+    replaced = workorders.update_workorder(workorder.public_id, tags=["hook", "ctest"])
+    cleared = workorders.update_workorder(workorder.public_id, tags=[])
+
+    assert replaced.tags == ("ctest", "hook")
+    assert cleared.tags == ()
+    history = workorders.get_workorder_history(workorder.public_id)
+    assert history.items[0].changes == {"tags": {"from": ["ctest", "hook"], "to": []}}
+    assert history.items[1].changes == {"tags": {"from": ["docs"], "to": ["ctest", "hook"]}}
+
+
+def test_list_workorders_filters_by_all_requested_tags(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    groups.create_group("Frontend", "Frontend work")
+    docs_hook = workorders.create_workorder(
+        "Backend",
+        "Docs hook",
+        "Brief",
+        tags=["docs", "hook"],
+    )
+    workorders.create_workorder("Backend", "Docs only", "Brief", tags=["docs"])
+    workorders.create_workorder("Frontend", "Hook only", "Brief", tags=["hook"])
+
+    assert [
+        item.public_id for item in workorders.list_workorders(tags=["docs", "hook"]).items
+    ] == [docs_hook.public_id]
+    assert {
+        item.public_id for item in workorders.list_workorders(tags=["docs"]).items
+    } == {"A-1", "A-2"}
+    assert workorders.list_workorders(tags=["missing"]).total == 0
+
+
+@pytest.mark.parametrize("tags", [[""], ["x" * 51], [1], ["line\nbreak"], ["tab\there"]])
+def test_invalid_tags_are_rejected(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+    tags: list[object],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+
+    with pytest.raises(ValidationError, match="tags"):
+        workorders.create_workorder("Backend", "Task", "Brief", tags=tags)
+
+
+def test_archived_workorders_are_excluded_but_retrievable(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Task", "Brief")
+
+    archived = workorders.set_workorder_archived(workorder.public_id, True)
+
+    assert archived.archived_at is not None
+    assert workorders.list_workorders().total == 0
+    assert workorders.list_workorders(include_archived=True).total == 1
+    assert workorders.get_workorder(workorder.public_id).archived_at is not None
+
+    restored = workorders.set_workorder_archived(workorder.public_id, False)
+    assert restored.archived_at is None
+    assert workorders.list_workorders().total == 1
+
+
+def test_archived_group_hides_its_workorders(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Task", "Brief")
+
+    groups.set_group_archived("Backend", True)
+
+    assert workorders.list_workorders().total == 0
+    assert workorders.list_workorders(include_archived=True).total == 1
+    fetched = workorders.get_workorder(workorder.public_id)
+    assert fetched.archived_at is not None
+    assert fetched.title == "Task"
+
+    groups.set_group_archived("Backend", False)
+    assert workorders.list_workorders().total == 1
+
+
+def test_archived_workorder_archive_is_idempotent(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Task", "Brief")
+
+    first = workorders.set_workorder_archived(workorder.public_id, True)
+    second = workorders.set_workorder_archived(workorder.public_id, True)
+
+    assert first.archived_at == second.archived_at
+
+
+def test_closed_at_tracks_lifecycle(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    open_workorder = workorders.create_workorder("Backend", "Open", "Brief")
+    done_workorder = workorders.create_workorder("Backend", "Done", "Brief", status="done")
+    cancelled_workorder = workorders.create_workorder(
+        "Backend",
+        "Cancelled",
+        "Brief",
+        status="cancelled",
+    )
+
+    assert open_workorder.closed_at is None
+    assert done_workorder.closed_at == done_workorder.created_at
+    assert cancelled_workorder.closed_at == cancelled_workorder.created_at
+
+    completed = workorders.complete_workorder(open_workorder.public_id)
+    assert completed.closed_at == completed.updated_at
+
+    reopened = workorders.update_workorder(completed.public_id, status="in_progress")
+    assert reopened.closed_at is None
+    assert workorders.get_workorder_history(completed.public_id).items[0].changes[
+        "closed_at"
+    ] == {"from": completed.closed_at, "to": None}
+
+
+def test_list_workorders_filters_by_closed_date(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    first = workorders.create_workorder("Backend", "First", "Brief", status="done")
+    workorders.create_workorder("Backend", "Second", "Brief", status="done")
+    workorders.create_workorder("Backend", "Still open", "Brief")
+
+    after_first = workorders.list_workorders(
+        status="done",
+        closed_after=first.closed_at,
+    )
+    before_second = workorders.list_workorders(
+        status="done",
+        closed_before=first.closed_at,
+    )
+
+    assert [item.public_id for item in after_first.items] == ["A-2", "A-1"]
+    assert [item.public_id for item in before_second.items] == ["A-1"]
+
+
+def test_closed_date_filters_require_iso_timestamps(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    _, workorders, _ = repositories
+
+    with pytest.raises(ValidationError, match="closed_after"):
+        workorders.list_workorders(closed_after="last tuesday")
+
+
 def test_history_paginates_newest_first(
     repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
 ) -> None:
@@ -331,6 +1039,41 @@ def test_created_history_contains_initial_values(
     assert created.action == "created"
     assert created.changes["title"] == {"from": None, "to": "Title"}
     assert created.changes["status"] == {"from": None, "to": "open"}
+
+
+def test_history_bounds_long_values_with_a_fingerprint(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    description = "x" * 100_000
+    workorder = workorders.create_workorder(
+        "Backend",
+        "Large",
+        "Brief",
+        description=description,
+    )
+
+    created = workorders.get_workorder_history(workorder.public_id).items[0]
+    marker = created.changes["description"]["to"]
+
+    assert marker["truncated"] is True
+    assert marker["length"] == 100_000
+    assert len(marker["sha256"]) == 64
+    assert "x" * 300 not in json.dumps(created.changes)
+    assert len(json.dumps(created.changes)) < 1_000
+
+
+def test_history_truncates_only_values_over_the_limit(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Small", "Brief", description="short")
+
+    created = workorders.get_workorder_history(workorder.public_id).items[0]
+
+    assert created.changes["description"]["to"] == "short"
 
 
 def test_observation_count_is_included(

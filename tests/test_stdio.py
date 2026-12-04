@@ -42,12 +42,14 @@ async def test_stdio_server_uses_nested_project_root(tmp_path: Path) -> None:
             },
         )
 
-    assert len(tools.tools) == 12
+    tool_names = {tool.name for tool in tools.tools}
+    assert {"createGroup", "createWorkorder", "listWorkorders"} <= tool_names
     assert created_group.structured_content is not None
     assert created_group.structured_content["group"]["shorthand"] == "A"
     assert created_workorder.structured_content is not None
     assert created_workorder.structured_content["workorder_id"] == "A-1"
     assert (project / ".agents" / "workorders.sqlite").exists()
+    assert (project / ".agents" / ".gitignore").read_text(encoding="utf-8") == "*\n"
     assert not (nested / ".agents").exists()
 
 

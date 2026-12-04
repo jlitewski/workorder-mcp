@@ -26,6 +26,14 @@ class WorkorderStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class WorkorderSort(StrEnum):
+    """Supported workorder list orderings."""
+
+    UPDATED = "updated"
+    ID = "id"
+    PRIORITY = "priority"
+
+
 @dataclass(frozen=True, slots=True)
 class Group:
     """A named group of workorders."""
@@ -36,6 +44,7 @@ class Group:
     brief: str
     description: str
     created_at: str
+    archived_at: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,8 +73,38 @@ class WorkorderSummary:
     brief: str
     kind: WorkorderKind
     status: WorkorderStatus
+    priority: int | None
     updated_at: str
+    closed_at: str | None
+    archived_at: str | None
     observation_count: int
+    tags: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class WorkorderLink:
+    """A typed link to another workorder, with its current status."""
+
+    workorder_id: str
+    status: WorkorderStatus
+
+
+@dataclass(frozen=True, slots=True)
+class WorkorderLinks:
+    """Inbound and outbound workorder links."""
+
+    blocks: tuple[WorkorderLink, ...]
+    blocked_by: tuple[WorkorderLink, ...]
+    relates: tuple[WorkorderLink, ...]
+
+    @property
+    def is_blocked(self) -> bool:
+        """Whether an unfinished workorder is blocking this one."""
+
+        return any(
+            link.status not in {WorkorderStatus.DONE, WorkorderStatus.CANCELLED}
+            for link in self.blocked_by
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,9 +119,14 @@ class Workorder:
     description: str
     kind: WorkorderKind
     status: WorkorderStatus
+    priority: int | None
     created_at: str
     updated_at: str
+    closed_at: str | None
+    archived_at: str | None
     observation_count: int
+    tags: tuple[str, ...]
+    links: WorkorderLinks
 
 
 @dataclass(frozen=True, slots=True)

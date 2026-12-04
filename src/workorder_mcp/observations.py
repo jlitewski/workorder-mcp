@@ -11,6 +11,7 @@ from workorder_mcp.errors import ConflictError, NotFoundError, ValidationError
 from workorder_mcp.history import append_history
 from workorder_mcp.identifiers import normalize_workorder_id
 from workorder_mcp.models import Observation, ObservationPage
+from workorder_mcp.sentinels import UNSET, UnsetType
 from workorder_mcp.validation import (
     SQLITE_MAX_INT,
     page_limit,
@@ -34,13 +35,6 @@ _OBSERVATION_SELECT = """
     JOIN workorders w ON w.id = o.workorder_id
     LEFT JOIN workorders rw ON rw.id = o.related_workorder_id
 """
-
-
-class _UnsetType:
-    __slots__ = ()
-
-
-UNSET = _UnsetType()
 
 
 class ObservationRepository:
@@ -141,7 +135,7 @@ class ObservationRepository:
         observation_id: int,
         *,
         observation: str | None = None,
-        related_workorder_id: str | _UnsetType | None = UNSET,
+        related_workorder_id: str | UnsetType | None = UNSET,
     ) -> Observation:
         """Update observation text or its related workorder link.
 
@@ -155,7 +149,7 @@ class ObservationRepository:
             if observation is not None
             else None
         )
-        related_provided = not isinstance(related_workorder_id, _UnsetType)
+        related_provided = not isinstance(related_workorder_id, UnsetType)
         related_public_id = (
             normalize_workorder_id(related_workorder_id)
             if related_provided and related_workorder_id is not None

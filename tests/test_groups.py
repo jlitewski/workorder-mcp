@@ -145,6 +145,110 @@ def test_list_groups_orders_by_shorthand(repository: GroupRepository) -> None:
     assert page.next_offset is None
 
 
+def test_list_groups_searches_name_brief_and_description(
+    repository: GroupRepository,
+) -> None:
+    repository.create_group("Backend", "API work")
+    repository.create_group("Docs", "Writing", "CTest hook documentation")
+    repository.create_group("Release", "Tagging")
+
+    assert [group.name for group in repository.list_groups(query="docs").items] == ["Docs"]
+    assert [group.name for group in repository.list_groups(query="API").items] == ["Backend"]
+    assert [group.name for group in repository.list_groups(query="ctest hook").items] == [
+        "Docs"
+    ]
+    assert repository.list_groups(query="   ").total == 3
+    assert repository.list_groups(query="missing").total == 0
+
+
+def test_update_group_changes_fields_and_keeps_shorthand(
+    repository: GroupRepository,
+) -> None:
+    repository.create_group("Backend", "Old brief", "Old description")
+
+    updated = repository.update_group(
+        "A",
+        name="Service",
+        brief="New brief",
+        description="New description",
+    )
+
+    assert updated.name == "Service"
+    assert updated.shorthand == "A"
+    assert updated.brief == "New brief"
+    assert updated.description == "New description"
+    assert repository.get_group("service").name == "Service"
+
+
+def test_update_group_can_clear_description(repository: GroupRepository) -> None:
+    repository.create_group("Backend", "Brief", "Longer context")
+
+    updated = repository.update_group("Backend", description="")
+
+    assert updated.description == ""
+
+
+def test_update_group_rejects_name_conflicts(repository: GroupRepository) -> None:
+    repository.create_group("Backend", "Brief")
+    repository.create_group("Frontend", "Brief")
+
+    with pytest.raises(ConflictError, match="already exists"):
+        repository.update_group("Frontend", name="backend")
+    with pytest.raises(ConflictError, match="reserved"):
+        repository.update_group("Frontend", name="A")
+
+
+def test_update_group_allows_its_own_name_and_shorthand(
+    repository: GroupRepository,
+) -> None:
+    repository.create_group("Backend", "Brief")
+
+    renamed = repository.update_group("Backend", name="Backend")
+    shorthand_named = repository.update_group("Backend", name="A")
+
+    assert renamed.name == "Backend"
+    assert shorthand_named.name == "A"
+    assert shorthand_named.shorthand == "A"
+
+
+def test_archived_groups_are_excluded_from_lists_but_retrievable(
+    repository: GroupRepository,
+) -> None:
+    repository.create_group("Backend", "Brief")
+    repository.create_group("Frontend", "Brief")
+
+    archived = repository.set_group_archived("Backend", True)
+    assert archived.archived_at is not None
+    assert [group.name for group in repository.list_groups().items] == ["Frontend"]
+    assert repository.get_group("Backend").name == "Backend"
+    assert [
+        group.name
+        for group in repository.list_groups(include_archived=True).items
+    ] == ["Backend", "Frontend"]
+
+    restored = repository.set_group_archived("Backend", False)
+    assert restored.archived_at is None
+    assert repository.list_groups().total == 2
+
+
+def test_archiving_is_idempotent(repository: GroupRepository) -> None:
+    repository.create_group("Backend", "Brief")
+
+    first = repository.set_group_archived("Backend", True)
+    second = repository.set_group_archived("Backend", True)
+
+    assert first.archived_at == second.archived_at
+
+
+def test_list_groups_search_treats_wildcards_literally(
+    repository: GroupRepository,
+) -> None:
+    repository.create_group("Percent", "100% coverage")
+
+    assert repository.list_groups(query="%").total == 1
+    assert repository.list_groups(query="_").total == 0
+
+
 def test_list_groups_paginates(repository: GroupRepository) -> None:
     for number in range(1, 4):
         repository.create_group(f"Group {number}", "Brief")

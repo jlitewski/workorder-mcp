@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from workorder_mcp.errors import ValidationError
 
 SQLITE_MAX_INT = 9_223_372_036_854_775_807
@@ -35,6 +37,62 @@ def optional_text(field: str, value: str | None, max_length: int) -> str:
     if len(normalized) > max_length:
         raise ValidationError(f"{field} must be at most {max_length} characters.")
     return normalized
+
+
+def optional_timestamp(value: str | None, *, field: str) -> str | None:
+    """Validate an optional ISO 8601 timestamp and return canonical UTC form."""
+
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValidationError(f"{field} must be an ISO 8601 string or null.")
+    normalized = value.strip()
+    if not normalized:
+        return None
+    try:
+        parsed = datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValidationError(
+            f"{field} must be an ISO 8601 timestamp such as 2026-12-04T12:00:00Z."
+        ) from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def optional_search_query(
+    value: str | None,
+    *,
+    max_length: int = 200,
+) -> str | None:
+    """Validate an optional substring search term, treating empty as absent."""
+
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValidationError("query must be a string or null.")
+    normalized = value.strip()
+    if not normalized:
+        return None
+    if "\x00" in normalized:
+        raise ValidationError("query must not contain NUL characters.")
+    if len(normalized) > max_length:
+        raise ValidationError(f"query must be at most {max_length} characters.")
+    return normalized
+
+
+def optional_priority(value: int | None, *, field: str = "priority") -> int | None:
+    """Validate a nullable workorder priority; lower values sort first."""
+
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValidationError(f"{field} must be an integer or null.")
+    if value < 0:
+        raise ValidationError(f"{field} must be zero or greater.")
+    if value > SQLITE_MAX_INT:
+        raise ValidationError(f"{field} is too large.")
+    return value
 
 
 def page_limit(limit: int, maximum: int) -> int:

@@ -37,6 +37,7 @@ from workorder_mcp.models import (
     Workorder,
     WorkorderKind,
     WorkorderPage,
+    WorkorderSort,
     WorkorderStatus,
     WorkorderSummary,
 )
@@ -44,7 +45,6 @@ from workorder_mcp.observations import (
     DEFAULT_OBSERVATION_PAGE_SIZE,
     MAX_OBSERVATION_LENGTH,
     MAX_OBSERVATION_PAGE_SIZE,
-    UNSET,
     ObservationRepository,
 )
 from workorder_mcp.schemas import (
@@ -55,27 +55,41 @@ from workorder_mcp.schemas import (
     HistoryPageResult,
     ObservationPageResult,
     ObservationResult,
+    WorkorderBatchResult,
+    WorkorderInput,
+    WorkorderLinkResult,
+    WorkorderLinksResult,
     WorkorderPageResult,
     WorkorderResult,
     WorkorderSummaryResult,
 )
+from workorder_mcp.sentinels import UNSET
 from workorder_mcp.validation import SQLITE_MAX_INT
 from workorder_mcp.workorders import (
     DEFAULT_WORKORDER_PAGE_SIZE,
     MAX_HISTORY_PAGE_SIZE,
+    MAX_LINKS_PER_WORKORDER,
+    MAX_TAGS_PER_WORKORDER,
+    MAX_WORKORDER_BATCH_SIZE,
     MAX_WORKORDER_BRIEF_LENGTH,
     MAX_WORKORDER_DESCRIPTION_LENGTH,
     MAX_WORKORDER_PAGE_SIZE,
     MAX_WORKORDER_TITLE_LENGTH,
+    WorkorderDraft,
     WorkorderRepository,
 )
 
 INSTRUCTIONS = """
 Track repository-local workorders without loading unnecessary context.
 
-Use listGroups and listWorkorders for compact discovery. Fetch long descriptions,
-history, and observations only when they are needed. Use observations to record
-durable cross-workorder context, and update statuses as work progresses.
+Use listGroups and listWorkorders for compact discovery. Filter with query,
+tags, status, kind, and closed dates; sort by priority or ID for a planned
+queue. Use createWorkorders for atomic batch imports. Decode dependencies with
+blocked_by and relates_to instead of prose. Record durable cross-workorder
+context in observations, and prefer completeWorkorder when closing leaves
+evidence. Mutations return compact summaries; fetch full descriptions, history,
+and observations only when they are needed. Archive stale work instead of
+deleting it.
 """.strip()
 
 READ_ONLY = ToolAnnotations(
@@ -244,6 +258,20 @@ def _register_tools(
     )
     @_tool_errors
     def list_groups(
+        query: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional case-insensitive text search over group name, brief, "
+                    "and description."
+                ),
+                max_length=200,
+            ),
+        ] = None,
+        include_archived: Annotated[
+            bool,
+            Field(description="Include archived groups."),
+        ] = False,
         limit: Annotated[
             int,
             Field(
@@ -263,9 +291,101 @@ def _register_tools(
             ),
         ] = 0,
     ) -> GroupPageResult:
-        """List group summaries and shorthands without long descriptions."""
+        """List group summaries and shorthands without long descriptions.
 
-        return _group_page(groups.list_groups(limit=limit, offset=offset))
+        Use query to filter by a case-insensitive text fragment.
+        """
+
+        return _group_page(
+            groups.list_groups(
+                query=query,
+                include_archived=include_archived,
+                limit=limit,
+                offset=offset,
+            )
+        )
+
+    @server.tool(
+        name="updateGroup",
+        title="Update Group",
+        annotations=UPDATE,
+    )
+    @_tool_errors
+    def update_group(
+        name_or_shorthand: Annotated[
+            str,
+            Field(
+                description="Group name or shorthand.",
+                min_length=1,
+                max_length=MAX_GROUP_NAME_LENGTH,
+            ),
+        ],
+        name: Annotated[
+            str | None,
+            Field(
+                description="New group name; omit to leave unchanged.",
+                max_length=MAX_GROUP_NAME_LENGTH,
+            ),
+        ] = None,
+        brief: Annotated[
+            str | None,
+            Field(
+                description="New brief; omit to leave unchanged.",
+                max_length=MAX_GROUP_BRIEF_LENGTH,
+            ),
+        ] = None,
+        description: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "New description; omit to leave unchanged, pass an empty string to clear."
+                ),
+                max_length=MAX_GROUP_DESCRIPTION_LENGTH,
+            ),
+        ] = None,
+    ) -> GroupSummaryResult:
+        """Correct a group's name, brief, or description.
+
+        Shorthands and workorder IDs do not change when a group is renamed.
+        """
+
+        group = groups.update_group(
+            name_or_shorthand,
+            name=name,
+            brief=brief,
+            description=description,
+        )
+        return _group_summary(group)
+
+    @server.tool(
+        name="archiveGroup",
+        title="Archive Group",
+        annotations=UPDATE,
+    )
+    @_tool_errors
+    def archive_group(
+        name_or_shorthand: Annotated[
+            str,
+            Field(
+                description="Group name or shorthand.",
+                min_length=1,
+                max_length=MAX_GROUP_NAME_LENGTH,
+            ),
+        ],
+        archived: Annotated[
+            bool,
+            Field(
+                description="True to archive, false to restore.",
+            ),
+        ] = True,
+    ) -> GroupSummaryResult:
+        """Archive or restore a group.
+
+        Archived groups and their workorders are excluded from default lists but
+        remain retrievable by ID and keep their history. Archiving is reversible.
+        """
+
+        return _group_summary(groups.set_group_archived(name_or_shorthand, archived))
 
     @server.tool(
         name="createWorkorder",
@@ -313,21 +433,108 @@ def _register_tools(
             WorkorderStatus,
             Field(description="Initial lifecycle state."),
         ] = WorkorderStatus.OPEN,
-    ) -> WorkorderResult:
+        priority: Annotated[
+            int | None,
+            Field(
+                description="Optional scheduling priority; lower values sort first.",
+                ge=0,
+                strict=True,
+            ),
+        ] = None,
+        blocked_by: Annotated[
+            list[str] | None,
+            Field(
+                description="Existing workorders that must finish before this one.",
+                max_length=MAX_LINKS_PER_WORKORDER,
+            ),
+        ] = None,
+        relates_to: Annotated[
+            list[str] | None,
+            Field(
+                description="Existing workorders with a non-blocking relation.",
+                max_length=MAX_LINKS_PER_WORKORDER,
+            ),
+        ] = None,
+        tags: Annotated[
+            list[str] | None,
+            Field(
+                description="Cross-cutting labels such as docs, hook, or ctest.",
+                max_length=MAX_TAGS_PER_WORKORDER,
+            ),
+        ] = None,
+    ) -> WorkorderSummaryResult:
         """Create a workorder in a group.
 
         The returned workorder_id is a stable group-number ID such as A-1.
+        Returns the compact summary shape; use getWorkorder for the description.
         """
 
         workorder = workorders.create_workorder(
             group,
             title,
             brief,
-            description,
-            kind,
-            status,
+            description=description,
+            kind=kind,
+            status=status,
+            priority=priority,
+            blocked_by=blocked_by,
+            relates_to=relates_to,
+            tags=tags,
         )
-        return _workorder(workorder)
+        return _workorder_summary(workorder)
+
+    @server.tool(
+        name="createWorkorders",
+        title="Create Workorders",
+        annotations=CREATE,
+    )
+    @_tool_errors
+    def create_workorders(
+        group: Annotated[
+            str,
+            Field(
+                description="Group name or shorthand.",
+                min_length=1,
+                max_length=MAX_GROUP_NAME_LENGTH,
+            ),
+        ],
+        items: Annotated[
+            list[WorkorderInput],
+            Field(
+                description="Workorders to create; IDs are returned in input order.",
+                min_length=1,
+                max_length=MAX_WORKORDER_BATCH_SIZE,
+            ),
+        ],
+    ) -> WorkorderBatchResult:
+        """Create several workorders in one atomic operation.
+
+        Either every workorder is created or none is. IDs are returned in input
+        order and assigned contiguously; a failed batch consumes no numbers.
+        Returns compact summaries; use getWorkorder for full descriptions.
+        """
+
+        created = workorders.create_workorders(
+            group,
+            [
+                WorkorderDraft(
+                    title=item.title,
+                    brief=item.brief,
+                    description=item.description,
+                    kind=item.kind,
+                    status=item.status,
+                    priority=item.priority,
+                    blocked_by=tuple(item.blocked_by),
+                    relates_to=tuple(item.relates_to),
+                    tags=tuple(item.tags),
+                )
+                for item in items
+            ],
+        )
+        return WorkorderBatchResult(
+            items=[_workorder_summary(workorder) for workorder in created],
+            count=len(created),
+        )
 
     @server.tool(
         name="getWorkorder",
@@ -374,6 +581,60 @@ def _register_tools(
             WorkorderKind | None,
             Field(description="Optional kind filter."),
         ] = None,
+        query: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional case-insensitive text search over title, brief, and "
+                    "description. Observations are not searched."
+                ),
+                max_length=200,
+            ),
+        ] = None,
+        tags: Annotated[
+            list[str] | None,
+            Field(
+                description="Only match workorders carrying every listed tag.",
+                max_length=MAX_TAGS_PER_WORKORDER,
+            ),
+        ] = None,
+        include_archived: Annotated[
+            bool,
+            Field(
+                description=(
+                    "Include archived workorders and workorders in archived groups."
+                ),
+            ),
+        ] = False,
+        closed_after: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Inclusive ISO 8601 lower bound on closed_at; only closed "
+                    "workorders match."
+                ),
+                max_length=64,
+            ),
+        ] = None,
+        closed_before: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Inclusive ISO 8601 upper bound on closed_at; only closed "
+                    "workorders match."
+                ),
+                max_length=64,
+            ),
+        ] = None,
+        sort: Annotated[
+            WorkorderSort,
+            Field(
+                description=(
+                    "Ordering: 'updated' (activity, default), 'id' (creation order), "
+                    "or 'priority' (lower first, unprioritized last)."
+                ),
+            ),
+        ] = WorkorderSort.UPDATED,
         limit: Annotated[
             int,
             Field(
@@ -393,8 +654,10 @@ def _register_tools(
             ),
         ] = 0,
     ) -> WorkorderPageResult:
-        """List compact workorder summaries, newest activity first.
+        """List compact workorder summaries.
 
+        The default order is newest activity first, which is feed order, not
+        backlog order. Use sort="priority" or sort="id" for planned queues.
         Long descriptions are omitted. Use getWorkorder for one full record.
         """
 
@@ -403,6 +666,12 @@ def _register_tools(
                 group=group,
                 status=status,
                 kind=kind,
+                query=query,
+                tags=tags,
+                closed_after=closed_after,
+                closed_before=closed_before,
+                include_archived=include_archived,
+                sort=sort,
                 limit=limit,
                 offset=offset,
             )
@@ -454,13 +723,68 @@ def _register_tools(
             WorkorderStatus | None,
             Field(description="New status; omit to leave unchanged."),
         ] = None,
-    ) -> WorkorderResult:
+        priority: Annotated[
+            int | None,
+            Field(
+                description=(
+                    "New scheduling priority (lower sorts sooner); omit to leave unchanged."
+                ),
+                ge=0,
+                strict=True,
+            ),
+        ] = None,
+        clear_priority: Annotated[
+            bool,
+            Field(description="Set true to remove the existing priority."),
+        ] = False,
+        blocked_by: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Replacement blocker list; pass [] to clear. Omit to leave unchanged."
+                ),
+                max_length=MAX_LINKS_PER_WORKORDER,
+            ),
+        ] = None,
+        relates_to: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Replacement relation list; pass [] to clear. Omit to leave unchanged."
+                ),
+                max_length=MAX_LINKS_PER_WORKORDER,
+            ),
+        ] = None,
+        tags: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Replacement tag list; pass [] to clear. Omit to leave unchanged."
+                ),
+                max_length=MAX_TAGS_PER_WORKORDER,
+            ),
+        ] = None,
+    ) -> WorkorderSummaryResult:
         """Update workorder fields and append a history event.
 
         Omit fields to leave them unchanged. Pass description="" to clear it.
+        Use clear_priority=true to remove a priority. Link lists replace the
+        existing set; pass [] to clear. Returns the compact summary shape; use
+        getWorkorder for the full description and current links.
         """
 
-        return _workorder(
+        if clear_priority and priority is not None:
+            raise ToolError("Provide priority or set clear_priority=true, not both.")
+
+        priority_value: object
+        if clear_priority:
+            priority_value = None
+        elif priority is not None:
+            priority_value = priority
+        else:
+            priority_value = UNSET
+
+        return _workorder_summary(
             workorders.update_workorder(
                 workorder_id,
                 title=title,
@@ -468,7 +792,91 @@ def _register_tools(
                 description=description,
                 kind=kind,
                 status=status,
+                priority=priority_value,
+                blocked_by=UNSET if blocked_by is None else blocked_by,
+                relates_to=UNSET if relates_to is None else relates_to,
+                tags=UNSET if tags is None else tags,
             )
+        )
+
+    @server.tool(
+        name="completeWorkorder",
+        title="Complete Workorder",
+        annotations=UPDATE,
+    )
+    @_tool_errors
+    def complete_workorder(
+        workorder_id: Annotated[
+            str,
+            Field(
+                description="Public workorder ID such as A-1.",
+                min_length=3,
+                max_length=MAX_WORKORDER_ID_LENGTH,
+            ),
+        ],
+        observation: Annotated[
+            str | None,
+            Field(
+                description="Optional evidence recorded atomically with the status change.",
+                max_length=MAX_OBSERVATION_LENGTH,
+            ),
+        ] = None,
+        related_workorder_id: Annotated[
+            str | None,
+            Field(
+                description="Optional workorder whose work informs the evidence.",
+                min_length=3,
+                max_length=MAX_WORKORDER_ID_LENGTH,
+            ),
+        ] = None,
+    ) -> WorkorderSummaryResult:
+        """Mark a workorder done and optionally record evidence in one transaction.
+
+        Prefer this over updateWorkorder(status="done") when closing should leave
+        evidence. A direct done transition remains allowed for workorders that
+        need no note. Completing an already-done workorder is rejected. Returns
+        the compact summary shape.
+        """
+
+        return _workorder_summary(
+            workorders.complete_workorder(
+                workorder_id,
+                observation=observation,
+                related_workorder_id=related_workorder_id,
+            )
+        )
+
+    @server.tool(
+        name="archiveWorkorder",
+        title="Archive Workorder",
+        annotations=UPDATE,
+    )
+    @_tool_errors
+    def archive_workorder(
+        workorder_id: Annotated[
+            str,
+            Field(
+                description="Public workorder ID such as A-1.",
+                min_length=3,
+                max_length=MAX_WORKORDER_ID_LENGTH,
+            ),
+        ],
+        archived: Annotated[
+            bool,
+            Field(
+                description="True to archive, false to restore.",
+            ),
+        ] = True,
+    ) -> WorkorderSummaryResult:
+        """Archive or restore a workorder.
+
+        Archived workorders are excluded from default lists but remain retrievable
+        by ID with full history and observations. Archiving is reversible; nothing
+        is deleted.
+        """
+
+        return _workorder_summary(
+            workorders.set_workorder_archived(workorder_id, archived)
         )
 
     @server.tool(
@@ -697,6 +1105,7 @@ def _group_summary(group: Group) -> GroupSummaryResult:
         shorthand=group.shorthand,
         brief=group.brief,
         has_description=bool(group.description),
+        archived_at=group.archived_at,
     )
 
 
@@ -711,7 +1120,7 @@ def _group_page(page: GroupPage) -> GroupPageResult:
     )
 
 
-def _workorder_summary(workorder: WorkorderSummary) -> WorkorderSummaryResult:
+def _workorder_summary(workorder: Workorder | WorkorderSummary) -> WorkorderSummaryResult:
     return WorkorderSummaryResult(
         workorder_id=workorder.public_id,
         group_name=workorder.group_name,
@@ -720,8 +1129,12 @@ def _workorder_summary(workorder: WorkorderSummary) -> WorkorderSummaryResult:
         brief=workorder.brief,
         kind=workorder.kind,
         status=workorder.status,
+        priority=workorder.priority,
         updated_at=workorder.updated_at,
+        closed_at=workorder.closed_at,
+        archived_at=workorder.archived_at,
         observation_count=workorder.observation_count,
+        tags=list(workorder.tags),
     )
 
 
@@ -735,9 +1148,28 @@ def _workorder(workorder: Workorder) -> WorkorderResult:
         description=workorder.description,
         kind=workorder.kind,
         status=workorder.status,
+        priority=workorder.priority,
         created_at=workorder.created_at,
         updated_at=workorder.updated_at,
+        closed_at=workorder.closed_at,
+        archived_at=workorder.archived_at,
         observation_count=workorder.observation_count,
+        tags=list(workorder.tags),
+        links=WorkorderLinksResult(
+            blocks=[
+                WorkorderLinkResult(workorder_id=link.workorder_id, status=link.status)
+                for link in workorder.links.blocks
+            ],
+            blocked_by=[
+                WorkorderLinkResult(workorder_id=link.workorder_id, status=link.status)
+                for link in workorder.links.blocked_by
+            ],
+            relates=[
+                WorkorderLinkResult(workorder_id=link.workorder_id, status=link.status)
+                for link in workorder.links.relates
+            ],
+            is_blocked=workorder.links.is_blocked,
+        ),
     )
 
 
