@@ -100,7 +100,8 @@ createWorkorder(
 ```
 
 `getWorkorder` returns `links.blocked_by` with the blocker's current status and
-`links.is_blocked`, plus `links.blocks` and `links.relates`.
+`links.is_blocked`, plus `links.blocks` and `links.relates`. Dependency cycles
+are rejected with the cycle path, so a blocker chain always has an end.
 
 ## Updating progress
 
@@ -174,7 +175,10 @@ archiveGroup(name_or_shorthand="A")
 ```
 
 Archived items are hidden from default lists but remain retrievable by ID.
-Nothing is hard-deleted.
+Nothing is hard-deleted. Archiving freezes content: workorder creation, updates,
+completion, group metadata edits, and observation edits against an archived
+group or workorder are rejected. Restore the group with
+`archiveGroup(..., archived=False)` before editing it.
 
 ## Context budget
 

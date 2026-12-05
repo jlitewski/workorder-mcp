@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable
 
+from workorder_mcp.archive import require_workorder_active
 from workorder_mcp.clock import utc_now
 from workorder_mcp.db import Database
 from workorder_mcp.errors import ConflictError, NotFoundError, ValidationError
@@ -79,6 +80,7 @@ class ObservationRepository:
                     target_id,
                     role="Workorder",
                 )
+                require_workorder_active(connection, target_id)
                 related_internal_id: int | None = None
                 if related_id is not None:
                     related_internal_id = _require_workorder(
@@ -162,14 +164,21 @@ class ObservationRepository:
             try:
                 row = connection.execute(
                     """
-                    SELECT id, workorder_id, related_workorder_id, observation
-                    FROM observations
-                    WHERE id = ?
+                    SELECT
+                        o.id,
+                        o.workorder_id,
+                        o.related_workorder_id,
+                        o.observation,
+                        w.public_id AS workorder_public_id
+                    FROM observations o
+                    JOIN workorders w ON w.id = o.workorder_id
+                    WHERE o.id = ?
                     """,
                     (normalized_id,),
                 ).fetchone()
                 if row is None:
                     raise NotFoundError(f"Observation '{normalized_id}' was not found.")
+                require_workorder_active(connection, str(row["workorder_public_id"]))
 
                 target_internal_id = int(row["workorder_id"])
                 new_observation = str(row["observation"])

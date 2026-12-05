@@ -228,7 +228,9 @@ createWorkorder(
 )
 ```
 
-`blocked_by` targets must already exist. `getWorkorder` returns `links.blocks`,
+`blocked_by` targets must already exist. Creating or updating a `blocks` link
+that would close a dependency cycle is rejected with the cycle path in the
+error. `getWorkorder` returns `links.blocks`,
 `links.blocked_by`, and `links.relates`, each with the linked workorder's current
 status. `links.is_blocked` is true only when at least one blocker is not `done`
 or `cancelled`. Archived workorders remain linked and still count as blockers
@@ -266,6 +268,13 @@ items keep their IDs, history, observations, and links. They are excluded from
 default `listGroups` and `listWorkorders` results but remain retrievable by ID.
 Pass `archived=false` to restore, or `include_archived=true` to list them. The
 server never hard-deletes groups or workorders.
+
+Archiving freezes content. Archived groups and workorders are read-only:
+`createWorkorder`, `createWorkorders`, `updateWorkorder`, `completeWorkorder`,
+`updateGroup`, `addObservation`, and `updateObservation` reject writes with an
+error naming the restore operation. Restore the group first with
+`archiveGroup(..., archived=false)`, then edit its workorders. Archive-state
+changes remain available, so a group can always be restored.
 
 ### Tags
 

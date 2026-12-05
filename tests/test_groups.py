@@ -211,6 +211,17 @@ def test_update_group_allows_its_own_name_and_shorthand(
     assert shorthand_named.shorthand == "A"
 
 
+def test_update_group_rejects_archived_group(repository: GroupRepository) -> None:
+    repository.create_group("Backend", "Old brief")
+    repository.set_group_archived("Backend", True)
+
+    with pytest.raises(ConflictError, match="Group 'Backend' is archived"):
+        repository.update_group("Backend", brief="New brief")
+
+    repository.set_group_archived("Backend", False)
+    assert repository.update_group("Backend", brief="New brief").brief == "New brief"
+
+
 def test_archived_groups_are_excluded_from_lists_but_retrievable(
     repository: GroupRepository,
 ) -> None:

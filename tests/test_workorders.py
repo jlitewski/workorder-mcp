@@ -674,6 +674,90 @@ def test_update_with_missing_link_target_leaves_links_unchanged(
     assert [link.workorder_id for link in refreshed.links.blocked_by] == ["A-1"]
 
 
+def test_two_workorder_blocking_cycle_is_rejected(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    first = workorders.create_workorder("Backend", "First", "Brief")
+    second = workorders.create_workorder("Backend", "Second", "Brief")
+    workorders.update_workorder(second.public_id, blocked_by=[first.public_id])
+
+    with pytest.raises(ConflictError, match=r"dependency cycle \(A-1 -> A-2 -> A-1\)"):
+        workorders.update_workorder(
+            first.public_id,
+            title="Should not stick",
+            blocked_by=[second.public_id],
+        )
+
+    assert workorders.get_workorder(first.public_id).title == "First"
+    assert workorders.get_workorder(first.public_id).links.blocked_by == ()
+    assert [
+        link.workorder_id
+        for link in workorders.get_workorder(second.public_id).links.blocked_by
+    ] == [first.public_id]
+
+
+def test_longer_blocking_cycle_is_rejected(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    first = workorders.create_workorder("Backend", "First", "Brief")
+    second = workorders.create_workorder("Backend", "Second", "Brief")
+    third = workorders.create_workorder("Backend", "Third", "Brief")
+    workorders.update_workorder(second.public_id, blocked_by=[first.public_id])
+    workorders.update_workorder(third.public_id, blocked_by=[second.public_id])
+
+    with pytest.raises(ConflictError, match=r"A-1 -> A-2 -> A-3 -> A-1"):
+        workorders.update_workorder(first.public_id, blocked_by=[third.public_id])
+
+
+def test_shared_blockers_do_not_look_like_a_cycle(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    root = workorders.create_workorder("Backend", "Root", "Brief")
+    left = workorders.create_workorder(
+        "Backend", "Left", "Brief", blocked_by=[root.public_id]
+    )
+    right = workorders.create_workorder(
+        "Backend", "Right", "Brief", blocked_by=[root.public_id]
+    )
+
+    leaf = workorders.create_workorder(
+        "Backend",
+        "Leaf",
+        "Brief",
+        blocked_by=[left.public_id, right.public_id],
+    )
+
+    assert [link.workorder_id for link in leaf.links.blocked_by] == [
+        left.public_id,
+        right.public_id,
+    ]
+
+
+def test_removing_a_blocker_allows_the_reverse_dependency(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    first = workorders.create_workorder("Backend", "First", "Brief")
+    second = workorders.create_workorder(
+        "Backend",
+        "Second",
+        "Brief",
+        blocked_by=[first.public_id],
+    )
+
+    workorders.update_workorder(second.public_id, blocked_by=[])
+    updated = workorders.update_workorder(first.public_id, blocked_by=[second.public_id])
+
+    assert [link.workorder_id for link in updated.links.blocked_by] == [second.public_id]
+
+
 def test_link_order_is_stable_across_multi_letter_shorthands(
     repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
 ) -> None:
@@ -911,6 +995,55 @@ def test_archived_workorders_are_excluded_but_retrievable(
     restored = workorders.set_workorder_archived(workorder.public_id, False)
     assert restored.archived_at is None
     assert workorders.list_workorders().total == 1
+
+
+def test_writes_to_archived_groups_are_rejected(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Task", "Brief")
+    groups.set_group_archived("Backend", True)
+
+    with pytest.raises(ConflictError, match="Group 'Backend' is archived"):
+        workorders.create_workorder("Backend", "New task", "Brief")
+    with pytest.raises(ConflictError, match="Group 'Backend' is archived"):
+        workorders.create_workorders(
+            "Backend",
+            [WorkorderDraft(title="Batch task", brief="Brief")],
+        )
+    with pytest.raises(ConflictError, match="Group 'Backend' is archived"):
+        workorders.update_workorder(workorder.public_id, title="Changed")
+    with pytest.raises(ConflictError, match="Group 'Backend' is archived"):
+        workorders.complete_workorder(workorder.public_id)
+    with pytest.raises(ConflictError, match="Group 'Backend' is archived"):
+        workorders.set_workorder_archived(workorder.public_id, False)
+
+    groups.set_group_archived("Backend", False)
+    assert workorders.update_workorder(workorder.public_id, title="Changed").title == (
+        "Changed"
+    )
+    assert workorders.create_workorder("Backend", "New task", "Brief").public_id == "A-2"
+
+
+def test_writes_to_archived_workorders_are_rejected(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Task", "Brief")
+    workorders.set_workorder_archived(workorder.public_id, True)
+
+    with pytest.raises(ConflictError, match="Workorder 'A-1' is archived"):
+        workorders.update_workorder(workorder.public_id, status="in_progress")
+    with pytest.raises(ConflictError, match="Workorder 'A-1' is archived"):
+        workorders.complete_workorder(workorder.public_id)
+
+    restored = workorders.set_workorder_archived(workorder.public_id, False)
+    assert restored.archived_at is None
+    assert workorders.update_workorder(workorder.public_id, status="in_progress").status is (
+        WorkorderStatus.IN_PROGRESS
+    )
 
 
 def test_archived_group_hides_its_workorders(

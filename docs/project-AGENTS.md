@@ -16,7 +16,8 @@ project-local at `.agents/workorders.sqlite`.
 - Use `addObservation` for durable context that another task or agent will need
   later. Link related workorders when applicable.
 - Archive stale groups and workorders with `archiveGroup` / `archiveWorkorder`
-  instead of deleting them.
+  instead of deleting them. Archived items are read-only; restore the group
+  first if more work is needed.
 - Fetch `getWorkorder`, `getGroupDesc`, observations, and history only when
   their detail is needed.
 - Use pagination for large lists.

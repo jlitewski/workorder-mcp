@@ -376,6 +376,46 @@ async def test_group_and_workorder_lifecycle_tools(client: Client) -> None:
 
 
 @pytest.mark.anyio
+async def test_writes_to_archived_groups_are_rejected_by_tools(client: Client) -> None:
+    await client.call_tool("createGroup", {"name": "Backend", "brief": "Brief"})
+    await client.call_tool("createWorkorder", {"group": "A", "title": "Task", "brief": "Brief"})
+    await client.call_tool("archiveGroup", {"name_or_shorthand": "A"})
+
+    create = await client.call_tool(
+        "createWorkorder",
+        {"group": "A", "title": "Hidden task", "brief": "Brief"},
+    )
+    batch = await client.call_tool(
+        "createWorkorders",
+        {"group": "A", "items": [{"title": "Hidden batch", "brief": "Brief"}]},
+    )
+    update = await client.call_tool(
+        "updateWorkorder",
+        {"workorder_id": "A-1", "status": "in_progress"},
+    )
+    complete = await client.call_tool("completeWorkorder", {"workorder_id": "A-1"})
+
+    for result in (create, batch, update, complete):
+        assert result.is_error is True
+        assert "archived" in text_content(result)
+        assert "archiveGroup" in text_content(result)
+
+    unarchived = await client.call_tool(
+        "archiveGroup",
+        {"name_or_shorthand": "A", "archived": False},
+    )
+    created = await client.call_tool(
+        "createWorkorder",
+        {"group": "A", "title": "Visible task", "brief": "Brief"},
+    )
+
+    assert unarchived.is_error is False
+    assert created.is_error is False
+    assert created.structured_content is not None
+    assert created.structured_content["workorder_id"] == "A-2"
+
+
+@pytest.mark.anyio
 async def test_closed_at_is_returned_and_filterable(client: Client) -> None:
     await client.call_tool("createGroup", {"name": "Backend", "brief": "Brief"})
     await client.call_tool("createWorkorder", {"group": "A", "title": "Task", "brief": "Brief"})

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from workorder_mcp.archive import require_group_active, require_workorder_active
 from workorder_mcp.clock import utc_now
 from workorder_mcp.db import Database
 from workorder_mcp.errors import ConflictError, NotFoundError, ValidationError
@@ -190,6 +192,10 @@ class WorkorderRepository:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 group_row = self._find_group_row(connection, group_identifier)
+                require_group_active(
+                    group_row,
+                    action="creating workorders in it",
+                )
                 number = int(group_row["next_workorder_number"])
                 shorthand = str(group_row["shorthand"])
 
@@ -493,6 +499,7 @@ class WorkorderRepository:
                         f"Workorder '{public_id}' was not found. "
                         "Use listWorkorders to see available workorders."
                     )
+                require_workorder_active(connection, public_id)
 
                 changes: dict[str, Any] = {}
                 _record_change(changes, "title", row["title"], normalized_title)
@@ -632,13 +639,29 @@ class WorkorderRepository:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 row = connection.execute(
-                    "SELECT id, archived_at FROM workorders WHERE public_id = ?",
+                    """
+                    SELECT
+                        w.id,
+                        w.archived_at,
+                        g.name AS group_name,
+                        g.archived_at AS group_archived_at
+                    FROM workorders w
+                    JOIN groups g ON g.id = w.group_id
+                    WHERE w.public_id = ?
+                    """,
                     (public_id,),
                 ).fetchone()
                 if row is None:
                     raise NotFoundError(
                         f"Workorder '{public_id}' was not found. "
                         "Use listWorkorders to see available workorders."
+                    )
+                if not archived and row["group_archived_at"] is not None:
+                    group_name = str(row["group_name"])
+                    raise ConflictError(
+                        f"Group '{group_name}' is archived; restore it with "
+                        f"archiveGroup(name_or_shorthand='{group_name}', archived=False) "
+                        f"before restoring its workorders."
                     )
                 current = row["archived_at"]
                 if (current is not None) != archived:
@@ -690,6 +713,7 @@ class WorkorderRepository:
                         f"Workorder '{public_id}' was not found. "
                         "Use listWorkorders to see available workorders."
                     )
+                require_workorder_active(connection, public_id)
 
                 internal_id = int(row["id"])
                 current_status = str(row["status"])
@@ -849,7 +873,7 @@ class WorkorderRepository:
     ) -> sqlite3.Row:
         row = connection.execute(
             """
-            SELECT id, shorthand, next_workorder_number
+            SELECT id, name, shorthand, archived_at, next_workorder_number
             FROM groups
             WHERE name_key = ? OR shorthand = ?
             LIMIT 1
@@ -996,6 +1020,70 @@ def _resolve_link_targets(
     return found
 
 
+def _assert_no_block_cycle(
+    connection: sqlite3.Connection,
+    *,
+    workorder_id: int,
+    source_public_id: str,
+    blocker_public_ids: Sequence[str],
+    replacing_inbound: bool,
+) -> None:
+    """Reject blockers that would close a cycle in the blocks graph.
+
+    Edges are stored blocker -> blocked. When *replacing_inbound* is true, the
+    source workorder's current inbound block edges are about to be deleted, so
+    they are excluded from the walk.
+    """
+
+    targets = set(blocker_public_ids)
+    if not targets:
+        return
+
+    rows = connection.execute(
+        """
+        SELECT blocker.public_id AS blocker_id, blocked.public_id AS blocked_id
+        FROM workorder_links l
+        JOIN workorders blocker ON blocker.id = l.from_workorder_id
+        JOIN workorders blocked ON blocked.id = l.to_workorder_id
+        WHERE l.link_type = 'blocks'
+          AND NOT (? AND l.to_workorder_id = ?)
+        """,
+        (1 if replacing_inbound else 0, workorder_id),
+    ).fetchall()
+
+    adjacency: dict[str, list[str]] = {}
+    for row in rows:
+        adjacency.setdefault(str(row["blocker_id"]), []).append(str(row["blocked_id"]))
+
+    parents: dict[str, str | None] = {source_public_id: None}
+    queue: deque[str] = deque([source_public_id])
+    closed_target: str | None = None
+    while queue:
+        current = queue.popleft()
+        if current in targets:
+            closed_target = current
+            break
+        for neighbour in adjacency.get(current, ()):
+            if neighbour not in parents:
+                parents[neighbour] = current
+                queue.append(neighbour)
+
+    if closed_target is None:
+        return
+
+    path: list[str] = []
+    node: str | None = closed_target
+    while node is not None:
+        path.append(node)
+        node = parents[node]
+    path.reverse()
+    cycle = " -> ".join([*path, source_public_id])
+    raise ConflictError(
+        f"Workorder '{source_public_id}' cannot be blocked by "
+        f"'{closed_target}': that creates a dependency cycle ({cycle})."
+    )
+
+
 def _insert_links(
     connection: sqlite3.Connection,
     *,
@@ -1009,6 +1097,13 @@ def _insert_links(
         connection,
         tuple(dict.fromkeys((*blocked_by, *relates_to))),
         source_public_id=source_public_id,
+    )
+    _assert_no_block_cycle(
+        connection,
+        workorder_id=workorder_id,
+        source_public_id=source_public_id,
+        blocker_public_ids=blocked_by,
+        replacing_inbound=False,
     )
     for public_id in blocked_by:
         connection.execute(
@@ -1042,6 +1137,13 @@ def _replace_blocked_by(
         connection,
         tuple(blocked_by),
         source_public_id=source_public_id,
+    )
+    _assert_no_block_cycle(
+        connection,
+        workorder_id=workorder_id,
+        source_public_id=source_public_id,
+        blocker_public_ids=blocked_by,
+        replacing_inbound=True,
     )
     connection.execute(
         "DELETE FROM workorder_links WHERE to_workorder_id = ? AND link_type = 'blocks'",

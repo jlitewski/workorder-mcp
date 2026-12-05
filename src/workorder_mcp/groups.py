@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable
 
+from workorder_mcp.archive import require_group_active
 from workorder_mcp.clock import utc_now
 from workorder_mcp.db import Database
 from workorder_mcp.errors import ConflictError, NotFoundError
@@ -178,7 +179,8 @@ class GroupRepository:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 row = connection.execute(
-                    "SELECT id, shorthand FROM groups WHERE name_key = ? OR shorthand = ?",
+                    "SELECT id, name, shorthand, archived_at "
+                    "FROM groups WHERE name_key = ? OR shorthand = ?",
                     (identifier.casefold(), identifier.upper()),
                 ).fetchone()
                 if row is None:
@@ -186,6 +188,7 @@ class GroupRepository:
                         f"Group '{identifier}' was not found. "
                         "Use listGroups to see available groups."
                     )
+                require_group_active(row, action="updating it")
 
                 group_id = int(row["id"])
                 assignments: list[str] = []

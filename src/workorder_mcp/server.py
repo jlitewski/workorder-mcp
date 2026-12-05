@@ -444,7 +444,10 @@ def _register_tools(
         blocked_by: Annotated[
             list[str] | None,
             Field(
-                description="Existing workorders that must finish before this one.",
+                description=(
+                    "Existing workorders that must finish before this one; "
+                    "dependency cycles are rejected."
+                ),
                 max_length=MAX_LINKS_PER_WORKORDER,
             ),
         ] = None,
@@ -741,7 +744,8 @@ def _register_tools(
             list[str] | None,
             Field(
                 description=(
-                    "Replacement blocker list; pass [] to clear. Omit to leave unchanged."
+                    "Replacement blocker list; pass [] to clear. Omit to leave "
+                    "unchanged. Dependency cycles are rejected."
                 ),
                 max_length=MAX_LINKS_PER_WORKORDER,
             ),

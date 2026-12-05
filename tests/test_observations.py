@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from workorder_mcp.db import Database
-from workorder_mcp.errors import NotFoundError, ValidationError
+from workorder_mcp.errors import ConflictError, NotFoundError, ValidationError
 from workorder_mcp.groups import GroupRepository
 from workorder_mcp.observations import MAX_OBSERVATION_LENGTH, ObservationRepository
 from workorder_mcp.workorders import WorkorderRepository
@@ -45,6 +45,56 @@ def make_workorders(
     first = workorders.create_workorder("Backend", "Backend task", "Brief")
     second = workorders.create_workorder("Frontend", "Frontend task", "Brief")
     return first.public_id, second.public_id
+
+
+def test_observation_writes_are_rejected_for_archived_workorders(
+    repositories: tuple[
+        GroupRepository,
+        WorkorderRepository,
+        ObservationRepository,
+        CounterClock,
+    ],
+) -> None:
+    groups, workorders, observations, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Task", "Brief")
+    observation = observations.add_observation(workorder.public_id, "Original context")
+    workorders.set_workorder_archived(workorder.public_id, True)
+
+    with pytest.raises(ConflictError, match="Workorder 'A-1' is archived"):
+        observations.add_observation(workorder.public_id, "New context")
+    with pytest.raises(ConflictError, match="Workorder 'A-1' is archived"):
+        observations.update_observation(observation.id, observation="Changed")
+    assert observations.list_observations(workorder.public_id).total == 1
+
+    workorders.set_workorder_archived(workorder.public_id, False)
+    assert (
+        observations.update_observation(observation.id, observation="Changed").observation
+        == "Changed"
+    )
+
+
+def test_observation_writes_are_rejected_for_archived_groups(
+    repositories: tuple[
+        GroupRepository,
+        WorkorderRepository,
+        ObservationRepository,
+        CounterClock,
+    ],
+) -> None:
+    groups, workorders, observations, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Task", "Brief")
+    observation = observations.add_observation(workorder.public_id, "Original context")
+    groups.set_group_archived("Backend", True)
+
+    with pytest.raises(ConflictError, match="Group 'Backend' is archived"):
+        observations.add_observation(workorder.public_id, "New context")
+    with pytest.raises(ConflictError, match="Group 'Backend' is archived"):
+        observations.update_observation(observation.id, observation="Changed")
+
+    groups.set_group_archived("Backend", False)
+    assert observations.list_observations(workorder.public_id).total == 1
 
 
 def test_add_observation_with_related_workorder(
