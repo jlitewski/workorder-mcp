@@ -255,6 +255,13 @@ class WorkorderRepository:
                         relates_to=item.relates_to,
                         created_at=created_at,
                     )
+                    if item.status is WorkorderStatus.DONE:
+                        _assert_not_blocked_for_completion(
+                            connection,
+                            workorder_id=workorder_id,
+                            public_id=public_id,
+                            current_status=item.status,
+                        )
                     _insert_tags(
                         connection,
                         workorder_id=workorder_id,
@@ -295,7 +302,11 @@ class WorkorderRepository:
                 (public_id,),
             ).fetchone()
             links = (
-                _load_links(connection, int(row["internal_id"]))
+                _load_links(
+                    connection,
+                    int(row["internal_id"]),
+                    source_status=WorkorderStatus(row["status"]),
+                )
                 if row is not None
                 else None
             )
@@ -610,6 +621,26 @@ class WorkorderRepository:
                             created_at=updated_at,
                         )
 
+                    final_status = (
+                        status_value
+                        if status_value is not None
+                        else WorkorderStatus(row["status"])
+                    )
+                    status_touched = (
+                        status_value is not None
+                        and status_value.value != row["status"]
+                    )
+                    links_changed = "blocked_by" in changes
+                    if final_status is WorkorderStatus.DONE and (
+                        status_touched or links_changed
+                    ):
+                        _assert_not_blocked_for_completion(
+                            connection,
+                            workorder_id=internal_id,
+                            public_id=public_id,
+                            current_status=WorkorderStatus(row["status"]),
+                        )
+
                     append_history(
                         connection,
                         internal_id,
@@ -727,6 +758,12 @@ class WorkorderRepository:
                         f"Workorder '{public_id}' is cancelled and cannot be completed. "
                         "Reopen it with updateWorkorder before completing it."
                     )
+                _assert_not_blocked_for_completion(
+                    connection,
+                    workorder_id=internal_id,
+                    public_id=public_id,
+                    current_status=WorkorderStatus(current_status),
+                )
 
                 related_internal_id: int | None = None
                 if related_id is not None:
@@ -1206,6 +1243,46 @@ def _current_blocked_by(connection: sqlite3.Connection, workorder_id: int) -> tu
     return tuple(str(row["public_id"]) for row in rows)
 
 
+def _open_blocker_ids(connection: sqlite3.Connection, workorder_id: int) -> list[str]:
+    rows = connection.execute(
+        """
+        SELECT blocker.public_id
+        FROM workorder_links l
+        JOIN workorders blocker ON blocker.id = l.from_workorder_id
+        WHERE l.to_workorder_id = ?
+          AND l.link_type = 'blocks'
+          AND blocker.status NOT IN (?, ?)
+        ORDER BY blocker.group_id, blocker.number
+        """,
+        (
+            workorder_id,
+            WorkorderStatus.DONE.value,
+            WorkorderStatus.CANCELLED.value,
+        ),
+    ).fetchall()
+    return [str(row["public_id"]) for row in rows]
+
+
+def _assert_not_blocked_for_completion(
+    connection: sqlite3.Connection,
+    *,
+    workorder_id: int,
+    public_id: str,
+    current_status: WorkorderStatus,
+) -> None:
+    if current_status is WorkorderStatus.BLOCKED:
+        raise ConflictError(
+            f"Workorder '{public_id}' has status 'blocked'; move it to "
+            "'open' or 'in_progress' before marking it done."
+        )
+    blockers = _open_blocker_ids(connection, workorder_id)
+    if blockers:
+        raise ConflictError(
+            f"Workorder '{public_id}' is blocked by {', '.join(blockers)}; "
+            "complete or remove those blockers before marking it done."
+        )
+
+
 def _current_relates(connection: sqlite3.Connection, workorder_id: int) -> tuple[str, ...]:
     rows = connection.execute(
         """
@@ -1224,7 +1301,12 @@ def _current_relates(connection: sqlite3.Connection, workorder_id: int) -> tuple
     return tuple(str(row["public_id"]) for row in rows)
 
 
-def _load_links(connection: sqlite3.Connection, workorder_id: int) -> WorkorderLinks:
+def _load_links(
+    connection: sqlite3.Connection,
+    workorder_id: int,
+    *,
+    source_status: WorkorderStatus,
+) -> WorkorderLinks:
     blocks = _link_targets(
         connection,
         """
@@ -1262,7 +1344,12 @@ def _load_links(connection: sqlite3.Connection, workorder_id: int) -> WorkorderL
         """,
         (workorder_id, workorder_id, workorder_id),
     )
-    return WorkorderLinks(blocks=blocks, blocked_by=blocked_by, relates=relates)
+    return WorkorderLinks(
+        source_status=source_status,
+        blocks=blocks,
+        blocked_by=blocked_by,
+        relates=relates,
+    )
 
 
 def _link_targets(

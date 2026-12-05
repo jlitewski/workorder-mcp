@@ -8,7 +8,12 @@ import pytest
 from workorder_mcp.db import Database
 from workorder_mcp.errors import ConflictError, NotFoundError, ValidationError
 from workorder_mcp.groups import GroupRepository
-from workorder_mcp.models import WorkorderKind, WorkorderStatus
+from workorder_mcp.models import (
+    WorkorderKind,
+    WorkorderLink,
+    WorkorderLinks,
+    WorkorderStatus,
+)
 from workorder_mcp.workorders import (
     MAX_WORKORDER_BATCH_SIZE,
     WorkorderDraft,
@@ -1078,6 +1083,196 @@ def test_archived_workorder_archive_is_idempotent(
     assert first.archived_at == second.archived_at
 
 
+def test_blocked_status_cannot_be_completed(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder(
+        "Backend",
+        "Blocked",
+        "Brief",
+        status="blocked",
+    )
+    assert workorder.links.is_blocked is True
+
+    with pytest.raises(ConflictError, match="has status 'blocked'"):
+        workorders.complete_workorder(workorder.public_id)
+    with pytest.raises(ConflictError, match="has status 'blocked'"):
+        workorders.update_workorder(workorder.public_id, status="done")
+
+    assert workorders.get_workorder(workorder.public_id).status is WorkorderStatus.BLOCKED
+    workorders.update_workorder(workorder.public_id, status="in_progress")
+    assert workorders.complete_workorder(workorder.public_id).status is WorkorderStatus.DONE
+
+
+def test_complete_rejects_an_open_blocker(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    blocker = workorders.create_workorder("Backend", "Blocker", "Brief")
+    blocked = workorders.create_workorder(
+        "Backend",
+        "Blocked",
+        "Brief",
+        blocked_by=[blocker.public_id],
+    )
+
+    with pytest.raises(ConflictError, match="blocked by A-1"):
+        workorders.complete_workorder(
+            blocked.public_id,
+            observation="Should not be recorded",
+        )
+
+    unchanged = workorders.get_workorder(blocked.public_id)
+    assert unchanged.status is WorkorderStatus.OPEN
+    assert unchanged.closed_at is None
+    assert unchanged.observation_count == 0
+
+    workorders.complete_workorder(blocker.public_id)
+    assert workorders.complete_workorder(blocked.public_id).status is WorkorderStatus.DONE
+
+
+def test_update_done_rejects_an_open_blocker_and_rolls_back(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    blocker = workorders.create_workorder("Backend", "Blocker", "Brief")
+    blocked = workorders.create_workorder(
+        "Backend",
+        "Blocked",
+        "Brief",
+        blocked_by=[blocker.public_id],
+    )
+
+    with pytest.raises(ConflictError, match="blocked by A-1"):
+        workorders.update_workorder(
+            blocked.public_id,
+            title="Should not stick",
+            status="done",
+        )
+
+    unchanged = workorders.get_workorder(blocked.public_id)
+    assert unchanged.status is WorkorderStatus.OPEN
+    assert unchanged.title == "Blocked"
+
+    # Removing the blocker and completing in one update is allowed.
+    completed = workorders.update_workorder(
+        blocked.public_id,
+        status="done",
+        blocked_by=[],
+    )
+    assert completed.status is WorkorderStatus.DONE
+    assert completed.links.blocked_by == ()
+
+
+def test_adding_an_open_blocker_to_a_done_workorder_is_rejected(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    blocker = workorders.create_workorder("Backend", "Blocker", "Brief")
+    done = workorders.create_workorder("Backend", "Done", "Brief", status="done")
+
+    with pytest.raises(ConflictError, match="blocked by A-1"):
+        workorders.update_workorder(
+            done.public_id,
+            blocked_by=[blocker.public_id],
+        )
+
+    assert workorders.get_workorder(done.public_id).links.blocked_by == ()
+
+
+def test_create_done_with_an_open_blocker_is_rejected(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    blocker = workorders.create_workorder("Backend", "Blocker", "Brief")
+
+    with pytest.raises(ConflictError, match="blocked by A-1"):
+        workorders.create_workorder(
+            "Backend",
+            "Done but blocked",
+            "Brief",
+            status="done",
+            blocked_by=[blocker.public_id],
+        )
+
+    assert workorders.list_workorders().total == 1
+    assert workorders.create_workorder("Backend", "Next", "Brief").public_id == "A-2"
+
+
+def test_is_blocked_reflects_status_and_open_blockers() -> None:
+    open_blocker = WorkorderLink("A-1", WorkorderStatus.OPEN)
+    for status in (WorkorderStatus.DONE, WorkorderStatus.CANCELLED):
+        links = WorkorderLinks(
+            source_status=status,
+            blocks=(),
+            blocked_by=(open_blocker,),
+            relates=(),
+        )
+        assert links.is_blocked is False
+
+    blocked_without_links = WorkorderLinks(
+        source_status=WorkorderStatus.BLOCKED,
+        blocks=(),
+        blocked_by=(),
+        relates=(),
+    )
+    assert blocked_without_links.is_blocked is True
+
+    open_without_links = WorkorderLinks(
+        source_status=WorkorderStatus.OPEN,
+        blocks=(),
+        blocked_by=(),
+        relates=(),
+    )
+    assert open_without_links.is_blocked is False
+
+
+def test_get_workorder_reports_legacy_done_workorder_as_not_blocked(
+    tmp_path: Path,
+) -> None:
+    from workorder_mcp.db import Database
+
+    database = Database(tmp_path / "legacy.sqlite")
+    database.initialize()
+    groups = GroupRepository(database)
+    workorders = WorkorderRepository(database)
+    groups.create_group("Backend", "Backend work")
+    blocker = workorders.create_workorder("Backend", "Blocker", "Brief")
+    target = workorders.create_workorder(
+        "Backend",
+        "Legacy done",
+        "Brief",
+        blocked_by=[blocker.public_id],
+    )
+    connection = database.connect()
+    try:
+        connection.execute(
+            "UPDATE workorders SET status = 'done', closed_at = updated_at "
+            "WHERE public_id = ?",
+            (target.public_id,),
+        )
+    finally:
+        connection.close()
+
+    fetched = workorders.get_workorder(target.public_id)
+
+    assert fetched.status is WorkorderStatus.DONE
+    assert fetched.links.blocked_by[0].workorder_id == blocker.public_id
+    assert fetched.links.is_blocked is False
+
+    # Unrelated edits are still possible, and the stale blocker can be removed.
+    renamed = workorders.update_workorder(target.public_id, title="Legacy renamed")
+    assert renamed.title == "Legacy renamed"
+    cleared = workorders.update_workorder(target.public_id, blocked_by=[])
+    assert cleared.links.blocked_by == ()
+
+
 def test_closed_at_tracks_lifecycle(
     repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
 ) -> None:
@@ -1143,7 +1338,7 @@ def test_history_paginates_newest_first(
     groups, workorders, _ = repositories
     groups.create_group("Backend", "Backend work")
     workorder = workorders.create_workorder("Backend", "Title", "Brief")
-    for status in ("in_progress", "blocked", "done"):
+    for status in ("in_progress", "blocked", "in_progress"):
         workorders.update_workorder(workorder.public_id, status=status)
 
     first_page = workorders.get_workorder_history(workorder.public_id, limit=2)

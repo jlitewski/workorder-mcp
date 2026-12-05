@@ -376,6 +376,49 @@ async def test_group_and_workorder_lifecycle_tools(client: Client) -> None:
 
 
 @pytest.mark.anyio
+async def test_completion_rejects_open_blockers(client: Client) -> None:
+    await client.call_tool("createGroup", {"name": "Backend", "brief": "Brief"})
+    await client.call_tool("createWorkorder", {"group": "A", "title": "Blocker", "brief": "Brief"})
+    await client.call_tool(
+        "createWorkorder",
+        {"group": "A", "title": "Blocked", "brief": "Brief", "blocked_by": ["A-1"]},
+    )
+
+    complete = await client.call_tool(
+        "completeWorkorder",
+        {"workorder_id": "A-2", "observation": "premature"},
+    )
+    update = await client.call_tool(
+        "updateWorkorder",
+        {"workorder_id": "A-2", "status": "done"},
+    )
+    create = await client.call_tool(
+        "createWorkorder",
+        {
+            "group": "A",
+            "title": "Done but blocked",
+            "brief": "Brief",
+            "status": "done",
+            "blocked_by": ["A-1"],
+        },
+    )
+
+    for result in (complete, update, create):
+        assert result.is_error is True
+        assert "blocked by A-1" in text_content(result)
+
+    unchanged = await client.call_tool("getWorkorder", {"workorder_id": "A-2"})
+    assert unchanged.structured_content is not None
+    assert unchanged.structured_content["status"] == "open"
+    assert unchanged.structured_content["observation_count"] == 0
+    assert unchanged.structured_content["links"]["is_blocked"] is True
+
+    await client.call_tool("completeWorkorder", {"workorder_id": "A-1"})
+    completed = await client.call_tool("completeWorkorder", {"workorder_id": "A-2"})
+    assert completed.is_error is False
+
+
+@pytest.mark.anyio
 async def test_writes_to_archived_groups_are_rejected_by_tools(client: Client) -> None:
     await client.call_tool("createGroup", {"name": "Backend", "brief": "Brief"})
     await client.call_tool("createWorkorder", {"group": "A", "title": "Task", "brief": "Brief"})

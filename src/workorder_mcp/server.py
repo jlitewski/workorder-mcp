@@ -724,7 +724,12 @@ def _register_tools(
         ] = None,
         status: Annotated[
             WorkorderStatus | None,
-            Field(description="New status; omit to leave unchanged."),
+            Field(
+                description=(
+                    "New status; omit to leave unchanged. Setting done requires "
+                    "that the workorder is not blocked and no open blocker remains."
+                ),
+            ),
         ] = None,
         priority: Annotated[
             int | None,
@@ -838,8 +843,10 @@ def _register_tools(
 
         Prefer this over updateWorkorder(status="done") when closing should leave
         evidence. A direct done transition remains allowed for workorders that
-        need no note. Completing an already-done workorder is rejected. Returns
-        the compact summary shape.
+        need no note. Completing a workorder whose status is 'blocked', or that
+        has an open blocker, is rejected; move it out of 'blocked' and complete
+        or remove the blocker first. Completing an already-done workorder is also
+        rejected. Returns the compact summary shape.
         """
 
         return _workorder_summary(

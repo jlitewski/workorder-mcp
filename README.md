@@ -232,10 +232,13 @@ createWorkorder(
 that would close a dependency cycle is rejected with the cycle path in the
 error. `getWorkorder` returns `links.blocks`,
 `links.blocked_by`, and `links.relates`, each with the linked workorder's current
-status. `links.is_blocked` is true only when at least one blocker is not `done`
-or `cancelled`. Archived workorders remain linked and still count as blockers
-until their status is closed; unarchive them or close them to clear the
-dependency. `relates` links are symmetric. On update, `blocked_by` and
+status. `links.is_blocked` is true when the workorder's status is `blocked` or
+when it has at least one blocker that is not `done` or `cancelled`; closed
+workorders always report `false`. Archived workorders remain linked and still
+count as blockers until their status is closed; unarchive them or close them to
+clear the dependency. A workorder cannot be marked `done` while its status is
+`blocked` or an open blocker remains. `relates` links are symmetric. On update,
+`blocked_by` and
 `relates_to` replace the existing set; pass `[]` to clear.
 
 Batch items may link only to workorders that already exist, including earlier
@@ -254,8 +257,13 @@ completeWorkorder(
 ```
 
 The observation is optional. A direct `updateWorkorder(status="done")` is still
-allowed for workorders that need no note. Completing an already-done or
-cancelled workorder is rejected.
+allowed for workorders that need no note, but both paths reject a `done`
+transition while the workorder's status is `blocked` or an open blocker remains.
+Move it to `open`/`in_progress`, and complete or remove the blocker, first.
+Removing the last blocker and setting `done` in the same update is allowed, but
+a separate move out of `blocked` is required. Completing an already-done or
+cancelled workorder is rejected. Creating a workorder directly as `done` with an
+open blocker is also rejected.
 
 `closed_at` is set when a workorder becomes `done` or `cancelled`, and cleared
 when it is reopened. `listWorkorders` accepts inclusive `closed_after` and

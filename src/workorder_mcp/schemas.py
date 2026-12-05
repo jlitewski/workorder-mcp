@@ -110,7 +110,10 @@ class WorkorderLinksResult(BaseModel):
         description="Workorders with a non-blocking relation.",
     )
     is_blocked: bool = Field(
-        description="Whether any blocked_by workorder is not done or cancelled.",
+        description=(
+            "Whether this workorder has status 'blocked' or an open blocked_by "
+            "workorder. Closed workorders always report false."
+        ),
     )
 
 

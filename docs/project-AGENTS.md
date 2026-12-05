@@ -12,7 +12,8 @@ project-local at `.agents/workorders.sqlite`.
 - Use `updateWorkorder` to move work through `open`, `in_progress`, `blocked`,
   `done`, or `cancelled`.
 - Use `completeWorkorder` with an `observation` when closing leaves evidence.
-- Use `blocked_by` and `relates_to` for dependencies instead of prose.
+- Use `blocked_by` and `relates_to` for dependencies instead of prose. Do not
+  mark a workorder `done` while it is `blocked` or a blocker is still open.
 - Use `addObservation` for durable context that another task or agent will need
   later. Link related workorders when applicable.
 - Archive stale groups and workorders with `archiveGroup` / `archiveWorkorder`

@@ -123,7 +123,11 @@ completeWorkorder(
 
 The status change and observation commit atomically. `completeWorkorder` also
 accepts `related_workorder_id` for cross-workorder evidence. Use
-`updateWorkorder(status="done")` only when no note is needed.
+`updateWorkorder(status="done")` only when no note is needed. Both paths reject
+`done` while the status is `blocked` or an open blocker remains. Move the
+workorder to `open`/`in_progress` and complete or remove the blocker first. A
+closed workorder always reports `links.is_blocked=false`, even if an old
+blocker is still open.
 
 Use `description=""` to clear a description. Omitting a field leaves it
 unchanged. Use `clear_priority=true` to remove a priority, and pass `tags=[]`,

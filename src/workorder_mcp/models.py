@@ -93,14 +93,22 @@ class WorkorderLink:
 class WorkorderLinks:
     """Inbound and outbound workorder links."""
 
+    source_status: WorkorderStatus
     blocks: tuple[WorkorderLink, ...]
     blocked_by: tuple[WorkorderLink, ...]
     relates: tuple[WorkorderLink, ...]
 
     @property
     def is_blocked(self) -> bool:
-        """Whether an unfinished workorder is blocking this one."""
+        """Whether this workorder is blocked by status or an unfinished blocker."""
 
+        if self.source_status in {
+            WorkorderStatus.DONE,
+            WorkorderStatus.CANCELLED,
+        }:
+            return False
+        if self.source_status is WorkorderStatus.BLOCKED:
+            return True
         return any(
             link.status not in {WorkorderStatus.DONE, WorkorderStatus.CANCELLED}
             for link in self.blocked_by
