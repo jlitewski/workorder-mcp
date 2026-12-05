@@ -26,6 +26,9 @@ class WorkorderStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+CLOSED_STATUSES = frozenset({WorkorderStatus.DONE, WorkorderStatus.CANCELLED})
+
+
 class WorkorderSort(StrEnum):
     """Supported workorder list orderings."""
 
@@ -111,17 +114,11 @@ class WorkorderLinks:
     def is_blocked(self) -> bool:
         """Whether this workorder is blocked by status or an unfinished blocker."""
 
-        if self.source_status in {
-            WorkorderStatus.DONE,
-            WorkorderStatus.CANCELLED,
-        }:
+        if self.source_status in CLOSED_STATUSES:
             return False
         if self.source_status is WorkorderStatus.BLOCKED:
             return True
-        return any(
-            link.status not in {WorkorderStatus.DONE, WorkorderStatus.CANCELLED}
-            for link in self.blocked_by
-        )
+        return any(link.status not in CLOSED_STATUSES for link in self.blocked_by)
 
 
 @dataclass(frozen=True, slots=True)

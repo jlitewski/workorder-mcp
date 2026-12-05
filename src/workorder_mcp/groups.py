@@ -8,7 +8,7 @@ from collections.abc import Callable
 from workorder_mcp.archive import require_group_active
 from workorder_mcp.clock import utc_now
 from workorder_mcp.db import Database
-from workorder_mcp.errors import ConflictError, NotFoundError
+from workorder_mcp.errors import ConflictError, group_not_found
 from workorder_mcp.models import Group, GroupPage
 from workorder_mcp.shorthand import index_to_shorthand
 from workorder_mcp.validation import (
@@ -128,9 +128,7 @@ class GroupRepository:
             connection.close()
 
         if row is None:
-            raise NotFoundError(
-                f"Group '{identifier}' was not found. Use listGroups to see available groups."
-            )
+            raise group_not_found(identifier)
         return _row_to_group(row)
 
     def get_group_brief(self, name_or_shorthand: str) -> str:
@@ -184,10 +182,7 @@ class GroupRepository:
                     (identifier.casefold(), identifier.upper()),
                 ).fetchone()
                 if row is None:
-                    raise NotFoundError(
-                        f"Group '{identifier}' was not found. "
-                        "Use listGroups to see available groups."
-                    )
+                    raise group_not_found(identifier)
                 require_group_active(row, action="updating it")
 
                 group_id = int(row["id"])
@@ -219,9 +214,7 @@ class GroupRepository:
                 shorthand = str(row["shorthand"])
             except sqlite3.IntegrityError as exc:
                 connection.rollback()
-                raise ConflictError(
-                    f"Could not update group '{identifier}': {exc}"
-                ) from exc
+                raise ConflictError(f"Could not update group '{identifier}': {exc}") from exc
             except Exception:
                 connection.rollback()
                 raise
@@ -252,10 +245,7 @@ class GroupRepository:
                     (identifier.casefold(), identifier.upper()),
                 ).fetchone()
                 if row is None:
-                    raise NotFoundError(
-                        f"Group '{identifier}' was not found. "
-                        "Use listGroups to see available groups."
-                    )
+                    raise group_not_found(identifier)
                 current = row["archived_at"]
                 if (current is not None) != archived:
                     connection.execute(

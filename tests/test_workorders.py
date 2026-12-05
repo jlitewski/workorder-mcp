@@ -107,10 +107,7 @@ def test_create_workorders_allocates_contiguous_ids_in_input_order(
 
     created = workorders.create_workorders(
         "Backend",
-        [
-            WorkorderDraft(title=f"Task {number}", brief="Brief")
-            for number in range(1, 4)
-        ],
+        [WorkorderDraft(title=f"Task {number}", brief="Brief") for number in range(1, 4)],
     )
 
     assert [workorder.public_id for workorder in created] == ["A-1", "A-2", "A-3"]
@@ -633,9 +630,7 @@ def test_update_replaces_links_and_records_history(
     assert [link.workorder_id for link in updated.links.blocked_by] == ["A-1", "A-2"]
     assert cleared.links.blocked_by == ()
     history = workorders.get_workorder_history(target.public_id)
-    assert history.items[0].changes == {
-        "blocked_by": {"from": ["A-1", "A-2"], "to": []}
-    }
+    assert history.items[0].changes == {"blocked_by": {"from": ["A-1", "A-2"], "to": []}}
     assert history.items[1].changes["blocked_by"] == {
         "from": [],
         "to": ["A-1", "A-2"],
@@ -699,8 +694,7 @@ def test_two_workorder_blocking_cycle_is_rejected(
     assert workorders.get_workorder(first.public_id).title == "First"
     assert workorders.get_workorder(first.public_id).links.blocked_by == ()
     assert [
-        link.workorder_id
-        for link in workorders.get_workorder(second.public_id).links.blocked_by
+        link.workorder_id for link in workorders.get_workorder(second.public_id).links.blocked_by
     ] == [first.public_id]
 
 
@@ -725,12 +719,8 @@ def test_shared_blockers_do_not_look_like_a_cycle(
     groups, workorders, _ = repositories
     groups.create_group("Backend", "Backend work")
     root = workorders.create_workorder("Backend", "Root", "Brief")
-    left = workorders.create_workorder(
-        "Backend", "Left", "Brief", blocked_by=[root.public_id]
-    )
-    right = workorders.create_workorder(
-        "Backend", "Right", "Brief", blocked_by=[root.public_id]
-    )
+    left = workorders.create_workorder("Backend", "Left", "Brief", blocked_by=[root.public_id])
+    right = workorders.create_workorder("Backend", "Right", "Brief", blocked_by=[root.public_id])
 
     leaf = workorders.create_workorder(
         "Backend",
@@ -963,12 +953,13 @@ def test_list_workorders_filters_by_all_requested_tags(
     workorders.create_workorder("Backend", "Docs only", "Brief", tags=["docs"])
     workorders.create_workorder("Frontend", "Hook only", "Brief", tags=["hook"])
 
-    assert [
-        item.public_id for item in workorders.list_workorders(tags=["docs", "hook"]).items
-    ] == [docs_hook.public_id]
-    assert {
-        item.public_id for item in workorders.list_workorders(tags=["docs"]).items
-    } == {"A-1", "A-2"}
+    assert [item.public_id for item in workorders.list_workorders(tags=["docs", "hook"]).items] == [
+        docs_hook.public_id
+    ]
+    assert {item.public_id for item in workorders.list_workorders(tags=["docs"]).items} == {
+        "A-1",
+        "A-2",
+    }
     assert workorders.list_workorders(tags=["missing"]).total == 0
 
 
@@ -1028,9 +1019,7 @@ def test_writes_to_archived_groups_are_rejected(
         workorders.set_workorder_archived(workorder.public_id, False)
 
     groups.set_group_archived("Backend", False)
-    assert workorders.update_workorder(workorder.public_id, title="Changed").title == (
-        "Changed"
-    )
+    assert workorders.update_workorder(workorder.public_id, title="Changed").title == ("Changed")
     assert workorders.create_workorder("Backend", "New task", "Brief").public_id == "A-2"
 
 
@@ -1269,8 +1258,6 @@ def test_is_blocked_reflects_status_and_open_blockers() -> None:
 def test_get_workorder_reports_legacy_done_workorder_as_not_blocked(
     tmp_path: Path,
 ) -> None:
-    from workorder_mcp.db import Database
-
     database = Database(tmp_path / "legacy.sqlite")
     database.initialize()
     groups = GroupRepository(database)
@@ -1286,8 +1273,7 @@ def test_get_workorder_reports_legacy_done_workorder_as_not_blocked(
     connection = database.connect()
     try:
         connection.execute(
-            "UPDATE workorders SET status = 'done', closed_at = updated_at "
-            "WHERE public_id = ?",
+            "UPDATE workorders SET status = 'done', closed_at = updated_at WHERE public_id = ?",
             (target.public_id,),
         )
     finally:
@@ -1329,9 +1315,10 @@ def test_closed_at_tracks_lifecycle(
 
     reopened = workorders.update_workorder(completed.public_id, status="in_progress")
     assert reopened.closed_at is None
-    assert workorders.get_workorder_history(completed.public_id).items[0].changes[
-        "closed_at"
-    ] == {"from": completed.closed_at, "to": None}
+    assert workorders.get_workorder_history(completed.public_id).items[0].changes["closed_at"] == {
+        "from": completed.closed_at,
+        "to": None,
+    }
 
 
 def test_list_workorders_filters_by_closed_date(

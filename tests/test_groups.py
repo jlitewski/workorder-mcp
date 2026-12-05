@@ -154,9 +154,7 @@ def test_list_groups_searches_name_brief_and_description(
 
     assert [group.name for group in repository.list_groups(query="docs").items] == ["Docs"]
     assert [group.name for group in repository.list_groups(query="API").items] == ["Backend"]
-    assert [group.name for group in repository.list_groups(query="ctest hook").items] == [
-        "Docs"
-    ]
+    assert [group.name for group in repository.list_groups(query="ctest hook").items] == ["Docs"]
     assert repository.list_groups(query="   ").total == 3
     assert repository.list_groups(query="missing").total == 0
 
@@ -232,10 +230,10 @@ def test_archived_groups_are_excluded_from_lists_but_retrievable(
     assert archived.archived_at is not None
     assert [group.name for group in repository.list_groups().items] == ["Frontend"]
     assert repository.get_group("Backend").name == "Backend"
-    assert [
-        group.name
-        for group in repository.list_groups(include_archived=True).items
-    ] == ["Backend", "Frontend"]
+    assert [group.name for group in repository.list_groups(include_archived=True).items] == [
+        "Backend",
+        "Frontend",
+    ]
 
     restored = repository.set_group_archived("Backend", False)
     assert restored.archived_at is None

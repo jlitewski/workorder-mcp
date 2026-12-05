@@ -167,13 +167,8 @@ def test_base_schema_database_is_migrated_without_losing_data(tmp_path: Path) ->
     connection = database.connect()
     try:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
-        columns = {
-            row["name"]
-            for row in connection.execute("PRAGMA table_info(workorders)")
-        }
-        workorder = connection.execute(
-            "SELECT public_id, priority FROM workorders"
-        ).fetchone()
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(workorders)")}
+        workorder = connection.execute("SELECT public_id, priority FROM workorders").fetchone()
         tables = {
             row["name"]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")

@@ -88,9 +88,7 @@ class WorkorderInput(BaseModel):
     )
     blocked_by: list[str] = Field(
         default_factory=list,
-        description=(
-            "Existing workorders that must finish before this one; cycles are rejected."
-        ),
+        description=("Existing workorders that must finish before this one; cycles are rejected."),
     )
     relates_to: list[str] = Field(
         default_factory=list,

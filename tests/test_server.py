@@ -366,8 +366,9 @@ async def test_group_and_workorder_lifecycle_tools(client: Client) -> None:
     assert fetched.structured_content is not None
     assert fetched.structured_content["archived_at"] is not None
     assert fetched.structured_content["archived_by"] == "group"
-    assert fetched.structured_content["group_archived_at"] == (
-        fetched.structured_content["archived_at"]
+    assert (
+        fetched.structured_content["group_archived_at"]
+        == (fetched.structured_content["archived_at"])
     )
     assert workorders_visible.structured_content["items"][0]["archived_by"] == "group"
     assert restore_group.structured_content is not None
@@ -562,9 +563,7 @@ async def test_text_search_tools(client: Client) -> None:
     no_match_groups = await client.call_tool("listGroups", {"query": "missing"})
 
     assert by_description.structured_content is not None
-    assert [item["workorder_id"] for item in by_description.structured_content["items"]] == [
-        "A-1"
-    ]
+    assert [item["workorder_id"] for item in by_description.structured_content["items"]] == ["A-1"]
     assert by_observation.structured_content is not None
     assert by_observation.structured_content["total"] == 0
     assert groups.structured_content is not None

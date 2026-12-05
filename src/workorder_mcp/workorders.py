@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -12,16 +11,32 @@ from typing import Any
 from workorder_mcp.archive import require_group_active, require_workorder_active
 from workorder_mcp.clock import utc_now
 from workorder_mcp.db import Database
-from workorder_mcp.errors import ConflictError, NotFoundError, ValidationError
+from workorder_mcp.errors import (
+    ConflictError,
+    NotFoundError,
+    ValidationError,
+    group_not_found,
+    workorder_not_found,
+)
 from workorder_mcp.history import append_history
 from workorder_mcp.identifiers import normalize_workorder_id
+from workorder_mcp.links import (
+    assert_not_blocked_for_completion,
+    current_blocked_by,
+    current_relates,
+    insert_links,
+    load_links,
+    normalize_link_ids,
+    replace_blocked_by,
+    replace_relates,
+)
 from workorder_mcp.models import (
+    CLOSED_STATUSES,
     ArchiveSource,
     HistoryEntry,
     HistoryPage,
     Workorder,
     WorkorderKind,
-    WorkorderLink,
     WorkorderLinks,
     WorkorderPage,
     WorkorderSort,
@@ -30,7 +45,14 @@ from workorder_mcp.models import (
 )
 from workorder_mcp.observations import MAX_OBSERVATION_LENGTH
 from workorder_mcp.sentinels import UNSET, UnsetType
-from workorder_mcp.shorthand import shorthand_to_index
+from workorder_mcp.tags import (
+    TAG_SEPARATOR,
+    current_tags,
+    insert_tags,
+    normalize_tags,
+    parse_tags,
+    replace_tags,
+)
 from workorder_mcp.validation import (
     optional_priority,
     optional_search_query,
@@ -48,9 +70,6 @@ DEFAULT_WORKORDER_PAGE_SIZE = 20
 MAX_WORKORDER_PAGE_SIZE = 100
 MAX_HISTORY_PAGE_SIZE = 100
 MAX_WORKORDER_BATCH_SIZE = 100
-MAX_LINKS_PER_WORKORDER = 100
-MAX_TAG_LENGTH = 50
-MAX_TAGS_PER_WORKORDER = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +100,7 @@ class _NormalizedDraft:
     tags: tuple[str, ...]
 
 
-_WORKORDER_SELECT = """
+_WORKORDER_SELECT = f"""
     SELECT
         w.id AS internal_id,
         w.public_id,
@@ -110,7 +129,7 @@ _WORKORDER_SELECT = """
         ) AS observation_count,
         COALESCE(
             (
-                SELECT group_concat(tag, char(31))
+                SELECT group_concat(tag, char({ord(TAG_SEPARATOR)}))
                 FROM workorder_tags t
                 WHERE t.workorder_id = w.id
             ),
@@ -188,9 +207,7 @@ class WorkorderRepository:
             )
 
         group_identifier = required_text("group", group, 100)
-        normalized_items = tuple(
-            _normalize_draft(item, index) for index, item in enumerate(items)
-        )
+        normalized_items = tuple(_normalize_draft(item, index) for index, item in enumerate(items))
         created_at = self._clock()
 
         public_ids: list[str] = []
@@ -208,9 +225,7 @@ class WorkorderRepository:
 
                 for item in normalized_items:
                     public_id = f"{shorthand}-{number}"
-                    closed_at = (
-                        created_at if _is_closed_status(item.status) else None
-                    )
+                    closed_at = created_at if _is_closed_status(item.status) else None
                     cursor = connection.execute(
                         """
                         INSERT INTO workorders (
@@ -254,7 +269,7 @@ class WorkorderRepository:
                         },
                         created_at=created_at,
                     )
-                    _insert_links(
+                    insert_links(
                         connection,
                         workorder_id=workorder_id,
                         source_public_id=public_id,
@@ -263,13 +278,13 @@ class WorkorderRepository:
                         created_at=created_at,
                     )
                     if item.status is WorkorderStatus.DONE:
-                        _assert_not_blocked_for_completion(
+                        assert_not_blocked_for_completion(
                             connection,
                             workorder_id=workorder_id,
                             public_id=public_id,
                             current_status=item.status,
                         )
-                    _insert_tags(
+                    insert_tags(
                         connection,
                         workorder_id=workorder_id,
                         tags=item.tags,
@@ -309,7 +324,7 @@ class WorkorderRepository:
                 (public_id,),
             ).fetchone()
             links = (
-                _load_links(
+                load_links(
                     connection,
                     int(row["internal_id"]),
                     source_status=WorkorderStatus(row["status"]),
@@ -321,10 +336,7 @@ class WorkorderRepository:
             connection.close()
 
         if row is None or links is None:
-            raise NotFoundError(
-                f"Workorder '{public_id}' was not found. "
-                "Use listWorkorders to see available workorders."
-            )
+            raise workorder_not_found(public_id)
         return _row_to_workorder(row, links)
 
     def list_workorders(
@@ -356,7 +368,7 @@ class WorkorderRepository:
         kind_value = _coerce_kind(kind) if kind is not None else None
         sort_value = _coerce_sort(sort)
         query_value = optional_search_query(query)
-        tags_value = _normalize_tags(tags, field="tags")
+        tags_value = normalize_tags(tags, field="tags")
         closed_after_value = optional_timestamp(closed_after, field="closed_after")
         closed_before_value = optional_timestamp(closed_before, field="closed_before")
 
@@ -483,19 +495,17 @@ class WorkorderRepository:
             optional_priority(priority) if not isinstance(priority, UnsetType) else UNSET
         )
         blocked_by_value = (
-            _normalize_link_ids(blocked_by, field="blocked_by")
+            normalize_link_ids(blocked_by, field="blocked_by")
             if not isinstance(blocked_by, UnsetType)
             else UNSET
         )
         relates_to_value = (
-            _normalize_link_ids(relates_to, field="relates_to")
+            normalize_link_ids(relates_to, field="relates_to")
             if not isinstance(relates_to, UnsetType)
             else UNSET
         )
         tags_value = (
-            _normalize_tags(tags, field="tags")
-            if not isinstance(tags, UnsetType)
-            else UNSET
+            normalize_tags(tags, field="tags") if not isinstance(tags, UnsetType) else UNSET
         )
 
         connection = self._database.connect()
@@ -513,10 +523,7 @@ class WorkorderRepository:
                     (public_id,),
                 ).fetchone()
                 if row is None:
-                    raise NotFoundError(
-                        f"Workorder '{public_id}' was not found. "
-                        "Use listWorkorders to see available workorders."
-                    )
+                    raise workorder_not_found(public_id)
                 require_workorder_active(connection, public_id)
 
                 changes: dict[str, Any] = {}
@@ -545,21 +552,21 @@ class WorkorderRepository:
 
                 internal_id = int(row["id"])
                 if not isinstance(blocked_by_value, UnsetType):
-                    current = list(_current_blocked_by(connection, internal_id))
+                    current = list(current_blocked_by(connection, internal_id))
                     if current != list(blocked_by_value):
                         changes["blocked_by"] = {
                             "from": current,
                             "to": list(blocked_by_value),
                         }
                 if not isinstance(relates_to_value, UnsetType):
-                    current = list(_current_relates(connection, internal_id))
+                    current = list(current_relates(connection, internal_id))
                     if current != list(relates_to_value):
                         changes["relates_to"] = {
                             "from": current,
                             "to": list(relates_to_value),
                         }
                 if not isinstance(tags_value, UnsetType):
-                    current = list(_current_tags(connection, internal_id))
+                    current = list(current_tags(connection, internal_id))
                     if current != list(tags_value):
                         changes["tags"] = {
                             "from": current,
@@ -568,13 +575,10 @@ class WorkorderRepository:
 
                 if changes:
                     updated_at = self._clock()
-                    if (
-                        status_value is not None
-                        and status_value is not WorkorderStatus(row["status"])
+                    if status_value is not None and status_value is not WorkorderStatus(
+                        row["status"]
                     ):
-                        new_closed_at = (
-                            updated_at if _is_closed_status(status_value) else None
-                        )
+                        new_closed_at = updated_at if _is_closed_status(status_value) else None
                         if new_closed_at != row["closed_at"]:
                             changes["closed_at"] = {
                                 "from": row["closed_at"],
@@ -586,9 +590,7 @@ class WorkorderRepository:
                         if field not in {"blocked_by", "relates_to", "tags"}
                     }
                     if scalar_changes:
-                        assignments = ", ".join(
-                            f"{field} = ?" for field in scalar_changes
-                        )
+                        assignments = ", ".join(f"{field} = ?" for field in scalar_changes)
                         values = [change["to"] for change in scalar_changes.values()]
                         connection.execute(
                             f"""
@@ -605,7 +607,7 @@ class WorkorderRepository:
                         )
 
                     if not isinstance(blocked_by_value, UnsetType):
-                        _replace_blocked_by(
+                        replace_blocked_by(
                             connection,
                             workorder_id=internal_id,
                             source_public_id=public_id,
@@ -613,7 +615,7 @@ class WorkorderRepository:
                             created_at=updated_at,
                         )
                     if not isinstance(relates_to_value, UnsetType):
-                        _replace_relates(
+                        replace_relates(
                             connection,
                             workorder_id=internal_id,
                             source_public_id=public_id,
@@ -621,7 +623,7 @@ class WorkorderRepository:
                             created_at=updated_at,
                         )
                     if not isinstance(tags_value, UnsetType):
-                        _replace_tags(
+                        replace_tags(
                             connection,
                             workorder_id=internal_id,
                             tags=tags_value,
@@ -629,19 +631,14 @@ class WorkorderRepository:
                         )
 
                     final_status = (
-                        status_value
-                        if status_value is not None
-                        else WorkorderStatus(row["status"])
+                        status_value if status_value is not None else WorkorderStatus(row["status"])
                     )
                     status_touched = (
-                        status_value is not None
-                        and status_value.value != row["status"]
+                        status_value is not None and status_value.value != row["status"]
                     )
                     links_changed = "blocked_by" in changes
-                    if final_status is WorkorderStatus.DONE and (
-                        status_touched or links_changed
-                    ):
-                        _assert_not_blocked_for_completion(
+                    if final_status is WorkorderStatus.DONE and (status_touched or links_changed):
+                        assert_not_blocked_for_completion(
                             connection,
                             workorder_id=internal_id,
                             public_id=public_id,
@@ -690,10 +687,7 @@ class WorkorderRepository:
                     (public_id,),
                 ).fetchone()
                 if row is None:
-                    raise NotFoundError(
-                        f"Workorder '{public_id}' was not found. "
-                        "Use listWorkorders to see available workorders."
-                    )
+                    raise workorder_not_found(public_id)
                 if not archived and row["group_archived_at"] is not None:
                     group_name = str(row["group_name"])
                     raise ConflictError(
@@ -747,10 +741,7 @@ class WorkorderRepository:
                     (public_id,),
                 ).fetchone()
                 if row is None:
-                    raise NotFoundError(
-                        f"Workorder '{public_id}' was not found. "
-                        "Use listWorkorders to see available workorders."
-                    )
+                    raise workorder_not_found(public_id)
                 require_workorder_active(connection, public_id)
 
                 internal_id = int(row["id"])
@@ -765,7 +756,7 @@ class WorkorderRepository:
                         f"Workorder '{public_id}' is cancelled and cannot be completed. "
                         "Reopen it with updateWorkorder before completing it."
                     )
-                _assert_not_blocked_for_completion(
+                assert_not_blocked_for_completion(
                     connection,
                     workorder_id=internal_id,
                     public_id=public_id,
@@ -782,9 +773,7 @@ class WorkorderRepository:
                         raise NotFoundError(f"Related workorder '{related_id}' was not found.")
                     related_internal_id = int(related_row["id"])
                     if related_internal_id == internal_id:
-                        raise ValidationError(
-                            "An observation cannot reference its own workorder."
-                        )
+                        raise ValidationError("An observation cannot reference its own workorder.")
 
                 connection.execute(
                     """
@@ -866,10 +855,7 @@ class WorkorderRepository:
                 (public_id,),
             ).fetchone()
             if workorder_row is None:
-                raise NotFoundError(
-                    f"Workorder '{public_id}' was not found. "
-                    "Use listWorkorders to see available workorders."
-                )
+                raise workorder_not_found(public_id)
 
             internal_id = int(workorder_row["id"])
             total = int(
@@ -925,453 +911,8 @@ class WorkorderRepository:
             (identifier.casefold(), identifier.upper()),
         ).fetchone()
         if row is None:
-            raise NotFoundError(
-                f"Group '{identifier}' was not found. Use listGroups to see available groups."
-            )
+            raise group_not_found(identifier)
         return row
-
-
-def _normalize_tags(
-    value: Sequence[str] | None,
-    *,
-    field: str,
-) -> tuple[str, ...]:
-    if value is None:
-        return ()
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
-        raise ValidationError(f"{field} must be a list of tags.")
-    if len(value) > MAX_TAGS_PER_WORKORDER:
-        raise ValidationError(
-            f"{field} must contain at most {MAX_TAGS_PER_WORKORDER} tags."
-        )
-    normalized: set[str] = set()
-    for tag in value:
-        if not isinstance(tag, str):
-            raise ValidationError(f"{field} must contain only strings.")
-        normalized_tag = tag.strip().casefold()
-        if not normalized_tag:
-            raise ValidationError(f"{field} must not contain empty tags.")
-        if any(ord(character) < 32 or ord(character) == 127 for character in normalized_tag):
-            raise ValidationError(f"{field} must not contain control characters.")
-        if len(normalized_tag) > MAX_TAG_LENGTH:
-            raise ValidationError(
-                f"{field} tags must be at most {MAX_TAG_LENGTH} characters."
-            )
-        normalized.add(normalized_tag)
-    return tuple(sorted(normalized))
-
-
-def _parse_tags(value: str) -> tuple[str, ...]:
-    if not value:
-        return ()
-    return tuple(sorted(value.split("\x1f")))
-
-
-def _insert_tags(
-    connection: sqlite3.Connection,
-    *,
-    workorder_id: int,
-    tags: Sequence[str],
-    created_at: str,
-) -> None:
-    for tag in tags:
-        connection.execute(
-            """
-            INSERT INTO workorder_tags (workorder_id, tag, created_at)
-            VALUES (?, ?, ?)
-            """,
-            (workorder_id, tag, created_at),
-        )
-
-
-def _replace_tags(
-    connection: sqlite3.Connection,
-    *,
-    workorder_id: int,
-    tags: Sequence[str],
-    created_at: str,
-) -> None:
-    connection.execute(
-        "DELETE FROM workorder_tags WHERE workorder_id = ?",
-        (workorder_id,),
-    )
-    _insert_tags(
-        connection,
-        workorder_id=workorder_id,
-        tags=tags,
-        created_at=created_at,
-    )
-
-
-def _current_tags(connection: sqlite3.Connection, workorder_id: int) -> tuple[str, ...]:
-    rows = connection.execute(
-        "SELECT tag FROM workorder_tags WHERE workorder_id = ? ORDER BY tag",
-        (workorder_id,),
-    ).fetchall()
-    return tuple(str(row["tag"]) for row in rows)
-
-
-def _normalize_link_ids(
-    value: Sequence[str] | None,
-    *,
-    field: str,
-) -> tuple[str, ...]:
-    if value is None:
-        return ()
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
-        raise ValidationError(f"{field} must be a list of workorder IDs.")
-    if len(value) > MAX_LINKS_PER_WORKORDER:
-        raise ValidationError(
-            f"{field} must contain at most {MAX_LINKS_PER_WORKORDER} workorder IDs."
-        )
-    normalized: list[str] = []
-    seen: set[str] = set()
-    for item in value:
-        public_id = normalize_workorder_id(item)
-        if public_id not in seen:
-            seen.add(public_id)
-            normalized.append(public_id)
-    normalized.sort(key=_link_sort_key)
-    return tuple(normalized)
-
-
-def _link_sort_key(public_id: str) -> tuple[int, int]:
-    shorthand, _, number = public_id.rpartition("-")
-    return shorthand_to_index(shorthand), int(number)
-
-
-def _resolve_link_targets(
-    connection: sqlite3.Connection,
-    public_ids: Sequence[str],
-    *,
-    source_public_id: str,
-) -> dict[str, int]:
-    if not public_ids:
-        return {}
-    placeholders = ", ".join("?" for _ in public_ids)
-    rows = connection.execute(
-        f"SELECT id, public_id FROM workorders WHERE public_id IN ({placeholders})",
-        public_ids,
-    ).fetchall()
-    found = {str(row["public_id"]): int(row["id"]) for row in rows}
-    missing = [public_id for public_id in public_ids if public_id not in found]
-    if missing:
-        raise NotFoundError(
-            "Linked workorder(s) not found: " + ", ".join(missing) + "."
-        )
-    if source_public_id in found:
-        raise ValidationError("A workorder cannot link to itself.")
-    return found
-
-
-def _assert_no_block_cycle(
-    connection: sqlite3.Connection,
-    *,
-    workorder_id: int,
-    source_public_id: str,
-    blocker_public_ids: Sequence[str],
-    replacing_inbound: bool,
-) -> None:
-    """Reject blockers that would close a cycle in the blocks graph.
-
-    Edges are stored blocker -> blocked. When *replacing_inbound* is true, the
-    source workorder's current inbound block edges are about to be deleted, so
-    they are excluded from the walk.
-    """
-
-    targets = set(blocker_public_ids)
-    if not targets:
-        return
-
-    rows = connection.execute(
-        """
-        SELECT blocker.public_id AS blocker_id, blocked.public_id AS blocked_id
-        FROM workorder_links l
-        JOIN workorders blocker ON blocker.id = l.from_workorder_id
-        JOIN workorders blocked ON blocked.id = l.to_workorder_id
-        WHERE l.link_type = 'blocks'
-          AND NOT (? AND l.to_workorder_id = ?)
-        """,
-        (1 if replacing_inbound else 0, workorder_id),
-    ).fetchall()
-
-    adjacency: dict[str, list[str]] = {}
-    for row in rows:
-        adjacency.setdefault(str(row["blocker_id"]), []).append(str(row["blocked_id"]))
-
-    parents: dict[str, str | None] = {source_public_id: None}
-    queue: deque[str] = deque([source_public_id])
-    closed_target: str | None = None
-    while queue:
-        current = queue.popleft()
-        if current in targets:
-            closed_target = current
-            break
-        for neighbour in adjacency.get(current, ()):
-            if neighbour not in parents:
-                parents[neighbour] = current
-                queue.append(neighbour)
-
-    if closed_target is None:
-        return
-
-    path: list[str] = []
-    node: str | None = closed_target
-    while node is not None:
-        path.append(node)
-        node = parents[node]
-    path.reverse()
-    cycle = " -> ".join([*path, source_public_id])
-    raise ConflictError(
-        f"Workorder '{source_public_id}' cannot be blocked by "
-        f"'{closed_target}': that creates a dependency cycle ({cycle})."
-    )
-
-
-def _insert_links(
-    connection: sqlite3.Connection,
-    *,
-    workorder_id: int,
-    source_public_id: str,
-    blocked_by: Sequence[str],
-    relates_to: Sequence[str],
-    created_at: str,
-) -> None:
-    targets = _resolve_link_targets(
-        connection,
-        tuple(dict.fromkeys((*blocked_by, *relates_to))),
-        source_public_id=source_public_id,
-    )
-    _assert_no_block_cycle(
-        connection,
-        workorder_id=workorder_id,
-        source_public_id=source_public_id,
-        blocker_public_ids=blocked_by,
-        replacing_inbound=False,
-    )
-    for public_id in blocked_by:
-        connection.execute(
-            """
-            INSERT INTO workorder_links (
-                from_workorder_id, to_workorder_id, link_type, created_at
-            ) VALUES (?, ?, 'blocks', ?)
-            """,
-            (targets[public_id], workorder_id, created_at),
-        )
-    for public_id in relates_to:
-        connection.execute(
-            """
-            INSERT INTO workorder_links (
-                from_workorder_id, to_workorder_id, link_type, created_at
-            ) VALUES (?, ?, 'relates', ?)
-            """,
-            (workorder_id, targets[public_id], created_at),
-        )
-
-
-def _replace_blocked_by(
-    connection: sqlite3.Connection,
-    *,
-    workorder_id: int,
-    source_public_id: str,
-    blocked_by: Sequence[str],
-    created_at: str,
-) -> None:
-    targets = _resolve_link_targets(
-        connection,
-        tuple(blocked_by),
-        source_public_id=source_public_id,
-    )
-    _assert_no_block_cycle(
-        connection,
-        workorder_id=workorder_id,
-        source_public_id=source_public_id,
-        blocker_public_ids=blocked_by,
-        replacing_inbound=True,
-    )
-    connection.execute(
-        "DELETE FROM workorder_links WHERE to_workorder_id = ? AND link_type = 'blocks'",
-        (workorder_id,),
-    )
-    for public_id in blocked_by:
-        connection.execute(
-            """
-            INSERT INTO workorder_links (
-                from_workorder_id, to_workorder_id, link_type, created_at
-            ) VALUES (?, ?, 'blocks', ?)
-            """,
-            (targets[public_id], workorder_id, created_at),
-        )
-
-
-def _replace_relates(
-    connection: sqlite3.Connection,
-    *,
-    workorder_id: int,
-    source_public_id: str,
-    relates_to: Sequence[str],
-    created_at: str,
-) -> None:
-    targets = _resolve_link_targets(
-        connection,
-        tuple(relates_to),
-        source_public_id=source_public_id,
-    )
-    connection.execute(
-        """
-        DELETE FROM workorder_links
-        WHERE link_type = 'relates'
-          AND (from_workorder_id = ? OR to_workorder_id = ?)
-        """,
-        (workorder_id, workorder_id),
-    )
-    for public_id in relates_to:
-        connection.execute(
-            """
-            INSERT INTO workorder_links (
-                from_workorder_id, to_workorder_id, link_type, created_at
-            ) VALUES (?, ?, 'relates', ?)
-            """,
-            (workorder_id, targets[public_id], created_at),
-        )
-
-
-def _current_blocked_by(connection: sqlite3.Connection, workorder_id: int) -> tuple[str, ...]:
-    rows = connection.execute(
-        """
-        SELECT w.public_id
-        FROM workorder_links l
-        JOIN workorders w ON w.id = l.from_workorder_id
-        WHERE l.to_workorder_id = ? AND l.link_type = 'blocks'
-        ORDER BY w.group_id, w.number
-        """,
-        (workorder_id,),
-    ).fetchall()
-    return tuple(str(row["public_id"]) for row in rows)
-
-
-def _open_blocker_ids(connection: sqlite3.Connection, workorder_id: int) -> list[str]:
-    rows = connection.execute(
-        """
-        SELECT blocker.public_id
-        FROM workorder_links l
-        JOIN workorders blocker ON blocker.id = l.from_workorder_id
-        WHERE l.to_workorder_id = ?
-          AND l.link_type = 'blocks'
-          AND blocker.status NOT IN (?, ?)
-        ORDER BY blocker.group_id, blocker.number
-        """,
-        (
-            workorder_id,
-            WorkorderStatus.DONE.value,
-            WorkorderStatus.CANCELLED.value,
-        ),
-    ).fetchall()
-    return [str(row["public_id"]) for row in rows]
-
-
-def _assert_not_blocked_for_completion(
-    connection: sqlite3.Connection,
-    *,
-    workorder_id: int,
-    public_id: str,
-    current_status: WorkorderStatus,
-) -> None:
-    if current_status is WorkorderStatus.BLOCKED:
-        raise ConflictError(
-            f"Workorder '{public_id}' has status 'blocked'; move it to "
-            "'open' or 'in_progress' before marking it done."
-        )
-    blockers = _open_blocker_ids(connection, workorder_id)
-    if blockers:
-        raise ConflictError(
-            f"Workorder '{public_id}' is blocked by {', '.join(blockers)}; "
-            "complete or remove those blockers before marking it done."
-        )
-
-
-def _current_relates(connection: sqlite3.Connection, workorder_id: int) -> tuple[str, ...]:
-    rows = connection.execute(
-        """
-        SELECT w.public_id
-        FROM workorder_links l
-        JOIN workorders w ON w.id = CASE
-            WHEN l.from_workorder_id = ? THEN l.to_workorder_id
-            ELSE l.from_workorder_id
-        END
-        WHERE l.link_type = 'relates'
-          AND (l.from_workorder_id = ? OR l.to_workorder_id = ?)
-        ORDER BY w.group_id, w.number
-        """,
-        (workorder_id, workorder_id, workorder_id),
-    ).fetchall()
-    return tuple(str(row["public_id"]) for row in rows)
-
-
-def _load_links(
-    connection: sqlite3.Connection,
-    workorder_id: int,
-    *,
-    source_status: WorkorderStatus,
-) -> WorkorderLinks:
-    blocks = _link_targets(
-        connection,
-        """
-        SELECT w.public_id, w.status
-        FROM workorder_links l
-        JOIN workorders w ON w.id = l.to_workorder_id
-        WHERE l.from_workorder_id = ? AND l.link_type = 'blocks'
-        ORDER BY w.group_id, w.number
-        """,
-        (workorder_id,),
-    )
-    blocked_by = _link_targets(
-        connection,
-        """
-        SELECT w.public_id, w.status
-        FROM workorder_links l
-        JOIN workorders w ON w.id = l.from_workorder_id
-        WHERE l.to_workorder_id = ? AND l.link_type = 'blocks'
-        ORDER BY w.group_id, w.number
-        """,
-        (workorder_id,),
-    )
-    relates = _link_targets(
-        connection,
-        """
-        SELECT w.public_id, w.status
-        FROM workorder_links l
-        JOIN workorders w ON w.id = CASE
-            WHEN l.from_workorder_id = ? THEN l.to_workorder_id
-            ELSE l.from_workorder_id
-        END
-        WHERE l.link_type = 'relates'
-          AND (l.from_workorder_id = ? OR l.to_workorder_id = ?)
-        ORDER BY w.group_id, w.number
-        """,
-        (workorder_id, workorder_id, workorder_id),
-    )
-    return WorkorderLinks(
-        source_status=source_status,
-        blocks=blocks,
-        blocked_by=blocked_by,
-        relates=relates,
-    )
-
-
-def _link_targets(
-    connection: sqlite3.Connection,
-    query: str,
-    parameters: tuple[object, ...],
-) -> tuple[WorkorderLink, ...]:
-    rows = connection.execute(query, parameters).fetchall()
-    return tuple(
-        WorkorderLink(
-            workorder_id=str(row["public_id"]),
-            status=WorkorderStatus(row["status"]),
-        )
-        for row in rows
-    )
 
 
 def _normalize_draft(item: WorkorderDraft, index: int) -> _NormalizedDraft:
@@ -1397,15 +938,15 @@ def _normalize_draft(item: WorkorderDraft, index: int) -> _NormalizedDraft:
         kind=_coerce_kind(item.kind, field=f"{prefix}.kind"),
         status=_coerce_status(item.status, field=f"{prefix}.status"),
         priority=optional_priority(item.priority, field=f"{prefix}.priority"),
-        blocked_by=_normalize_link_ids(
+        blocked_by=normalize_link_ids(
             item.blocked_by,
             field=f"{prefix}.blocked_by",
         ),
-        relates_to=_normalize_link_ids(
+        relates_to=normalize_link_ids(
             item.relates_to,
             field=f"{prefix}.relates_to",
         ),
-        tags=_normalize_tags(item.tags, field=f"{prefix}.tags"),
+        tags=normalize_tags(item.tags, field=f"{prefix}.tags"),
     )
 
 
@@ -1434,7 +975,7 @@ def _coerce_status(
 
 
 def _is_closed_status(value: WorkorderStatus) -> bool:
-    return value in {WorkorderStatus.DONE, WorkorderStatus.CANCELLED}
+    return value in CLOSED_STATUSES
 
 
 def _coerce_sort(value: WorkorderSort | str) -> WorkorderSort:
@@ -1468,18 +1009,12 @@ def _row_to_summary(row: sqlite3.Row) -> WorkorderSummary:
         updated_at=str(row["updated_at"]),
         closed_at=str(row["closed_at"]) if row["closed_at"] is not None else None,
         archived_at=str(row["archived_at"]) if row["archived_at"] is not None else None,
-        archived_by=(
-            ArchiveSource(row["archived_by"])
-            if row["archived_by"] is not None
-            else None
-        ),
+        archived_by=(ArchiveSource(row["archived_by"]) if row["archived_by"] is not None else None),
         group_archived_at=(
-            str(row["group_archived_at"])
-            if row["group_archived_at"] is not None
-            else None
+            str(row["group_archived_at"]) if row["group_archived_at"] is not None else None
         ),
         observation_count=int(row["observation_count"]),
-        tags=_parse_tags(row["tags_concat"]),
+        tags=parse_tags(row["tags_concat"]),
     )
 
 
@@ -1498,17 +1033,11 @@ def _row_to_workorder(row: sqlite3.Row, links: WorkorderLinks) -> Workorder:
         updated_at=str(row["updated_at"]),
         closed_at=str(row["closed_at"]) if row["closed_at"] is not None else None,
         archived_at=str(row["archived_at"]) if row["archived_at"] is not None else None,
-        archived_by=(
-            ArchiveSource(row["archived_by"])
-            if row["archived_by"] is not None
-            else None
-        ),
+        archived_by=(ArchiveSource(row["archived_by"]) if row["archived_by"] is not None else None),
         group_archived_at=(
-            str(row["group_archived_at"])
-            if row["group_archived_at"] is not None
-            else None
+            str(row["group_archived_at"]) if row["group_archived_at"] is not None else None
         ),
         observation_count=int(row["observation_count"]),
-        tags=_parse_tags(row["tags_concat"]),
+        tags=parse_tags(row["tags_concat"]),
         links=links,
     )

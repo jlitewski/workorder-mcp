@@ -25,3 +25,15 @@ class ConflictError(WorkorderError):
 
 class NotFoundError(WorkorderError):
     """A requested resource does not exist."""
+
+
+def workorder_not_found(public_id: str) -> NotFoundError:
+    return NotFoundError(
+        f"Workorder '{public_id}' was not found. Use listWorkorders to see available workorders."
+    )
+
+
+def group_not_found(identifier: str) -> NotFoundError:
+    return NotFoundError(
+        f"Group '{identifier}' was not found. Use listGroups to see available groups."
+    )

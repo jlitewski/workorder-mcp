@@ -32,9 +32,7 @@ def append_history(
             (workorder_id,),
         ).fetchone()[0]
     )
-    bounded_changes = {
-        field: _bound_change(change) for field, change in changes.items()
-    }
+    bounded_changes = {field: _bound_change(change) for field, change in changes.items()}
     connection.execute(
         """
         INSERT INTO workorder_history (

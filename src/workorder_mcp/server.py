@@ -28,6 +28,7 @@ from workorder_mcp.groups import (
     GroupRepository,
 )
 from workorder_mcp.identifiers import MAX_WORKORDER_ID_LENGTH
+from workorder_mcp.links import MAX_LINKS_PER_WORKORDER
 from workorder_mcp.models import (
     Group,
     GroupPage,
@@ -36,6 +37,8 @@ from workorder_mcp.models import (
     ObservationPage,
     Workorder,
     WorkorderKind,
+    WorkorderLink,
+    WorkorderLinks,
     WorkorderPage,
     WorkorderSort,
     WorkorderStatus,
@@ -64,12 +67,11 @@ from workorder_mcp.schemas import (
     WorkorderSummaryResult,
 )
 from workorder_mcp.sentinels import UNSET
+from workorder_mcp.tags import MAX_TAGS_PER_WORKORDER
 from workorder_mcp.validation import SQLITE_MAX_INT
 from workorder_mcp.workorders import (
     DEFAULT_WORKORDER_PAGE_SIZE,
     MAX_HISTORY_PAGE_SIZE,
-    MAX_LINKS_PER_WORKORDER,
-    MAX_TAGS_PER_WORKORDER,
     MAX_WORKORDER_BATCH_SIZE,
     MAX_WORKORDER_BRIEF_LENGTH,
     MAX_WORKORDER_DESCRIPTION_LENGTH,
@@ -110,6 +112,102 @@ UPDATE = ToolAnnotations(
     idempotent_hint=True,
     open_world_hint=False,
 )
+
+WorkorderIdArg = Annotated[
+    str,
+    Field(
+        description="Public workorder ID such as A-1.",
+        min_length=3,
+        max_length=MAX_WORKORDER_ID_LENGTH,
+    ),
+]
+GroupArg = Annotated[
+    str,
+    Field(
+        description="Group name or shorthand.",
+        min_length=1,
+        max_length=MAX_GROUP_NAME_LENGTH,
+    ),
+]
+OptionalGroupArg = Annotated[
+    str | None,
+    Field(
+        description="Optional group name or shorthand.",
+        max_length=MAX_GROUP_NAME_LENGTH,
+    ),
+]
+GroupLimitArg = Annotated[
+    int,
+    Field(
+        description="Maximum groups to return.",
+        ge=1,
+        strict=True,
+        le=MAX_GROUP_PAGE_SIZE,
+    ),
+]
+GroupOffsetArg = Annotated[
+    int,
+    Field(
+        description="Number of groups to skip.",
+        ge=0,
+        le=SQLITE_MAX_INT,
+        strict=True,
+    ),
+]
+WorkorderLimitArg = Annotated[
+    int,
+    Field(
+        description="Maximum workorders to return.",
+        ge=1,
+        strict=True,
+        le=MAX_WORKORDER_PAGE_SIZE,
+    ),
+]
+WorkorderOffsetArg = Annotated[
+    int,
+    Field(
+        description="Number of workorders to skip.",
+        ge=0,
+        le=SQLITE_MAX_INT,
+        strict=True,
+    ),
+]
+HistoryLimitArg = Annotated[
+    int,
+    Field(
+        description="Maximum history events to return.",
+        ge=1,
+        strict=True,
+        le=MAX_HISTORY_PAGE_SIZE,
+    ),
+]
+HistoryOffsetArg = Annotated[
+    int,
+    Field(
+        description="Number of history events to skip.",
+        ge=0,
+        le=SQLITE_MAX_INT,
+        strict=True,
+    ),
+]
+ObservationLimitArg = Annotated[
+    int,
+    Field(
+        description="Maximum observations to return.",
+        ge=1,
+        strict=True,
+        le=MAX_OBSERVATION_PAGE_SIZE,
+    ),
+]
+ObservationOffsetArg = Annotated[
+    int,
+    Field(
+        description="Number of observations to skip.",
+        ge=0,
+        le=SQLITE_MAX_INT,
+        strict=True,
+    ),
+]
 
 
 def create_server(settings: Settings | None = None) -> MCPServer:
@@ -215,14 +313,7 @@ def _register_tools(
     )
     @_tool_errors
     def get_group_brief(
-        name_or_shorthand: Annotated[
-            str,
-            Field(
-                description="Group name or shorthand.",
-                min_length=1,
-                max_length=MAX_GROUP_NAME_LENGTH,
-            ),
-        ],
+        name_or_shorthand: GroupArg,
     ) -> str:
         """Return only a group's short brief.
 
@@ -238,14 +329,7 @@ def _register_tools(
     )
     @_tool_errors
     def get_group_description(
-        name_or_shorthand: Annotated[
-            str,
-            Field(
-                description="Group name or shorthand.",
-                min_length=1,
-                max_length=MAX_GROUP_NAME_LENGTH,
-            ),
-        ],
+        name_or_shorthand: GroupArg,
     ) -> str:
         """Return a group's long description, or an empty string if none exists."""
 
@@ -262,8 +346,7 @@ def _register_tools(
             str | None,
             Field(
                 description=(
-                    "Optional case-insensitive text search over group name, brief, "
-                    "and description."
+                    "Optional case-insensitive text search over group name, brief, and description."
                 ),
                 max_length=200,
             ),
@@ -272,24 +355,8 @@ def _register_tools(
             bool,
             Field(description="Include archived groups."),
         ] = False,
-        limit: Annotated[
-            int,
-            Field(
-                description="Maximum groups to return.",
-                ge=1,
-                strict=True,
-                le=MAX_GROUP_PAGE_SIZE,
-            ),
-        ] = DEFAULT_GROUP_PAGE_SIZE,
-        offset: Annotated[
-            int,
-            Field(
-                description="Number of groups to skip.",
-                ge=0,
-                le=SQLITE_MAX_INT,
-                strict=True,
-            ),
-        ] = 0,
+        limit: GroupLimitArg = DEFAULT_GROUP_PAGE_SIZE,
+        offset: GroupOffsetArg = 0,
     ) -> GroupPageResult:
         """List group summaries and shorthands without long descriptions.
 
@@ -312,14 +379,7 @@ def _register_tools(
     )
     @_tool_errors
     def update_group(
-        name_or_shorthand: Annotated[
-            str,
-            Field(
-                description="Group name or shorthand.",
-                min_length=1,
-                max_length=MAX_GROUP_NAME_LENGTH,
-            ),
-        ],
+        name_or_shorthand: GroupArg,
         name: Annotated[
             str | None,
             Field(
@@ -364,14 +424,7 @@ def _register_tools(
     )
     @_tool_errors
     def archive_group(
-        name_or_shorthand: Annotated[
-            str,
-            Field(
-                description="Group name or shorthand.",
-                min_length=1,
-                max_length=MAX_GROUP_NAME_LENGTH,
-            ),
-        ],
+        name_or_shorthand: GroupArg,
         archived: Annotated[
             bool,
             Field(
@@ -394,14 +447,7 @@ def _register_tools(
     )
     @_tool_errors
     def create_workorder(
-        group: Annotated[
-            str,
-            Field(
-                description="Group name or shorthand.",
-                min_length=1,
-                max_length=MAX_GROUP_NAME_LENGTH,
-            ),
-        ],
+        group: GroupArg,
         title: Annotated[
             str,
             Field(
@@ -493,14 +539,7 @@ def _register_tools(
     )
     @_tool_errors
     def create_workorders(
-        group: Annotated[
-            str,
-            Field(
-                description="Group name or shorthand.",
-                min_length=1,
-                max_length=MAX_GROUP_NAME_LENGTH,
-            ),
-        ],
+        group: GroupArg,
         items: Annotated[
             list[WorkorderInput],
             Field(
@@ -546,14 +585,7 @@ def _register_tools(
     )
     @_tool_errors
     def get_workorder(
-        workorder_id: Annotated[
-            str,
-            Field(
-                description="Public workorder ID such as A-1.",
-                min_length=3,
-                max_length=MAX_WORKORDER_ID_LENGTH,
-            ),
-        ],
+        workorder_id: WorkorderIdArg,
     ) -> WorkorderResult:
         """Return full details for one workorder.
 
@@ -569,13 +601,7 @@ def _register_tools(
     )
     @_tool_errors
     def list_workorders(
-        group: Annotated[
-            str | None,
-            Field(
-                description="Optional group name or shorthand.",
-                max_length=MAX_GROUP_NAME_LENGTH,
-            ),
-        ] = None,
+        group: OptionalGroupArg = None,
         status: Annotated[
             WorkorderStatus | None,
             Field(description="Optional status filter."),
@@ -604,17 +630,14 @@ def _register_tools(
         include_archived: Annotated[
             bool,
             Field(
-                description=(
-                    "Include archived workorders and workorders in archived groups."
-                ),
+                description=("Include archived workorders and workorders in archived groups."),
             ),
         ] = False,
         closed_after: Annotated[
             str | None,
             Field(
                 description=(
-                    "Inclusive ISO 8601 lower bound on closed_at; only closed "
-                    "workorders match."
+                    "Inclusive ISO 8601 lower bound on closed_at; only closed workorders match."
                 ),
                 max_length=64,
             ),
@@ -623,8 +646,7 @@ def _register_tools(
             str | None,
             Field(
                 description=(
-                    "Inclusive ISO 8601 upper bound on closed_at; only closed "
-                    "workorders match."
+                    "Inclusive ISO 8601 upper bound on closed_at; only closed workorders match."
                 ),
                 max_length=64,
             ),
@@ -638,24 +660,8 @@ def _register_tools(
                 ),
             ),
         ] = WorkorderSort.UPDATED,
-        limit: Annotated[
-            int,
-            Field(
-                description="Maximum workorders to return.",
-                ge=1,
-                strict=True,
-                le=MAX_WORKORDER_PAGE_SIZE,
-            ),
-        ] = DEFAULT_WORKORDER_PAGE_SIZE,
-        offset: Annotated[
-            int,
-            Field(
-                description="Number of workorders to skip.",
-                ge=0,
-                le=SQLITE_MAX_INT,
-                strict=True,
-            ),
-        ] = 0,
+        limit: WorkorderLimitArg = DEFAULT_WORKORDER_PAGE_SIZE,
+        offset: WorkorderOffsetArg = 0,
     ) -> WorkorderPageResult:
         """List compact workorder summaries.
 
@@ -687,14 +693,7 @@ def _register_tools(
     )
     @_tool_errors
     def update_workorder(
-        workorder_id: Annotated[
-            str,
-            Field(
-                description="Public workorder ID such as A-1.",
-                min_length=3,
-                max_length=MAX_WORKORDER_ID_LENGTH,
-            ),
-        ],
+        workorder_id: WorkorderIdArg,
         title: Annotated[
             str | None,
             Field(
@@ -767,9 +766,7 @@ def _register_tools(
         tags: Annotated[
             list[str] | None,
             Field(
-                description=(
-                    "Replacement tag list; pass [] to clear. Omit to leave unchanged."
-                ),
+                description=("Replacement tag list; pass [] to clear. Omit to leave unchanged."),
                 max_length=MAX_TAGS_PER_WORKORDER,
             ),
         ] = None,
@@ -815,14 +812,7 @@ def _register_tools(
     )
     @_tool_errors
     def complete_workorder(
-        workorder_id: Annotated[
-            str,
-            Field(
-                description="Public workorder ID such as A-1.",
-                min_length=3,
-                max_length=MAX_WORKORDER_ID_LENGTH,
-            ),
-        ],
+        workorder_id: WorkorderIdArg,
         observation: Annotated[
             str | None,
             Field(
@@ -864,14 +854,7 @@ def _register_tools(
     )
     @_tool_errors
     def archive_workorder(
-        workorder_id: Annotated[
-            str,
-            Field(
-                description="Public workorder ID such as A-1.",
-                min_length=3,
-                max_length=MAX_WORKORDER_ID_LENGTH,
-            ),
-        ],
+        workorder_id: WorkorderIdArg,
         archived: Annotated[
             bool,
             Field(
@@ -886,9 +869,7 @@ def _register_tools(
         is deleted.
         """
 
-        return _workorder_summary(
-            workorders.set_workorder_archived(workorder_id, archived)
-        )
+        return _workorder_summary(workorders.set_workorder_archived(workorder_id, archived))
 
     @server.tool(
         name="getWorkorderHistory",
@@ -897,32 +878,9 @@ def _register_tools(
     )
     @_tool_errors
     def get_workorder_history(
-        workorder_id: Annotated[
-            str,
-            Field(
-                description="Public workorder ID such as A-1.",
-                min_length=3,
-                max_length=MAX_WORKORDER_ID_LENGTH,
-            ),
-        ],
-        limit: Annotated[
-            int,
-            Field(
-                description="Maximum history events to return.",
-                ge=1,
-                strict=True,
-                le=MAX_HISTORY_PAGE_SIZE,
-            ),
-        ] = DEFAULT_WORKORDER_PAGE_SIZE,
-        offset: Annotated[
-            int,
-            Field(
-                description="Number of history events to skip.",
-                ge=0,
-                le=SQLITE_MAX_INT,
-                strict=True,
-            ),
-        ] = 0,
+        workorder_id: WorkorderIdArg,
+        limit: HistoryLimitArg = DEFAULT_WORKORDER_PAGE_SIZE,
+        offset: HistoryOffsetArg = 0,
     ) -> HistoryPageResult:
         """Return immutable workorder history, newest first.
 
@@ -944,14 +902,7 @@ def _register_tools(
     )
     @_tool_errors
     def add_observation(
-        workorder_id: Annotated[
-            str,
-            Field(
-                description="Workorder receiving the note, such as C-4.",
-                min_length=3,
-                max_length=MAX_WORKORDER_ID_LENGTH,
-            ),
-        ],
+        workorder_id: WorkorderIdArg,
         observation: Annotated[
             str,
             Field(
@@ -1054,32 +1005,9 @@ def _register_tools(
     )
     @_tool_errors
     def list_observations(
-        workorder_id: Annotated[
-            str,
-            Field(
-                description="Public workorder ID such as C-4.",
-                min_length=3,
-                max_length=MAX_WORKORDER_ID_LENGTH,
-            ),
-        ],
-        limit: Annotated[
-            int,
-            Field(
-                description="Maximum observations to return.",
-                ge=1,
-                strict=True,
-                le=MAX_OBSERVATION_PAGE_SIZE,
-            ),
-        ] = DEFAULT_OBSERVATION_PAGE_SIZE,
-        offset: Annotated[
-            int,
-            Field(
-                description="Number of observations to skip.",
-                ge=0,
-                le=SQLITE_MAX_INT,
-                strict=True,
-            ),
-        ] = 0,
+        workorder_id: WorkorderIdArg,
+        limit: ObservationLimitArg = DEFAULT_OBSERVATION_PAGE_SIZE,
+        offset: ObservationOffsetArg = 0,
     ) -> ObservationPageResult:
         """List a workorder's observations chronologically.
 
@@ -1153,39 +1081,24 @@ def _workorder_summary(workorder: Workorder | WorkorderSummary) -> WorkorderSumm
 
 def _workorder(workorder: Workorder) -> WorkorderResult:
     return WorkorderResult(
-        workorder_id=workorder.public_id,
-        group_name=workorder.group_name,
-        group_shorthand=workorder.group_shorthand,
-        title=workorder.title,
-        brief=workorder.brief,
+        **_workorder_summary(workorder).model_dump(),
         description=workorder.description,
-        kind=workorder.kind,
-        status=workorder.status,
-        priority=workorder.priority,
         created_at=workorder.created_at,
-        updated_at=workorder.updated_at,
-        closed_at=workorder.closed_at,
-        archived_at=workorder.archived_at,
-        archived_by=workorder.archived_by,
-        group_archived_at=workorder.group_archived_at,
-        observation_count=workorder.observation_count,
-        tags=list(workorder.tags),
-        links=WorkorderLinksResult(
-            blocks=[
-                WorkorderLinkResult(workorder_id=link.workorder_id, status=link.status)
-                for link in workorder.links.blocks
-            ],
-            blocked_by=[
-                WorkorderLinkResult(workorder_id=link.workorder_id, status=link.status)
-                for link in workorder.links.blocked_by
-            ],
-            relates=[
-                WorkorderLinkResult(workorder_id=link.workorder_id, status=link.status)
-                for link in workorder.links.relates
-            ],
-            is_blocked=workorder.links.is_blocked,
-        ),
+        links=_workorder_links(workorder.links),
     )
+
+
+def _workorder_links(links: WorkorderLinks) -> WorkorderLinksResult:
+    return WorkorderLinksResult(
+        blocks=[_workorder_link(link) for link in links.blocks],
+        blocked_by=[_workorder_link(link) for link in links.blocked_by],
+        relates=[_workorder_link(link) for link in links.relates],
+        is_blocked=links.is_blocked,
+    )
+
+
+def _workorder_link(link: WorkorderLink) -> WorkorderLinkResult:
+    return WorkorderLinkResult(workorder_id=link.workorder_id, status=link.status)
 
 
 def _workorder_page(page: WorkorderPage) -> WorkorderPageResult:

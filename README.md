@@ -311,6 +311,8 @@ Back up the database before upgrading a shared project.
 Version 0.2.0 changes mutation responses to compact summaries. Call
 `getWorkorder` or `getGroupDesc` when long text is needed, and expect the new
 `priority`, `tags`, `links`, `closed_at`, and `archived_at` fields in results.
+Version 0.2.1 adds archive provenance (`archived_by`, `group_archived_at`) and
+makes `blocked` status and open blockers prevent completion.
 
 ### Group shorthands
 
@@ -406,6 +408,7 @@ source .venv/bin/activate
 python -m pip install -e '.[dev]'
 pytest
 ruff check .
+ruff format --check .
 ```
 
 On Windows, activate with `.venv\Scripts\activate`.
