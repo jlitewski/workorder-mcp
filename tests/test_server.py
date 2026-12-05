@@ -365,10 +365,17 @@ async def test_group_and_workorder_lifecycle_tools(client: Client) -> None:
     assert workorders_visible.structured_content["total"] == 1
     assert fetched.structured_content is not None
     assert fetched.structured_content["archived_at"] is not None
+    assert fetched.structured_content["archived_by"] == "group"
+    assert fetched.structured_content["group_archived_at"] == (
+        fetched.structured_content["archived_at"]
+    )
+    assert workorders_visible.structured_content["items"][0]["archived_by"] == "group"
     assert restore_group.structured_content is not None
     assert restore_group.structured_content["archived_at"] is None
     assert archive_workorder.structured_content is not None
     assert archive_workorder.structured_content["archived_at"] is not None
+    assert archive_workorder.structured_content["archived_by"] == "workorder"
+    assert archive_workorder.structured_content["group_archived_at"] is None
     assert workorders_after_archive.structured_content is not None
     assert workorders_after_archive.structured_content["total"] == 0
     assert restored_workorder.structured_content is not None

@@ -16,6 +16,7 @@ from workorder_mcp.errors import ConflictError, NotFoundError, ValidationError
 from workorder_mcp.history import append_history
 from workorder_mcp.identifiers import normalize_workorder_id
 from workorder_mcp.models import (
+    ArchiveSource,
     HistoryEntry,
     HistoryPage,
     Workorder,
@@ -93,7 +94,13 @@ _WORKORDER_SELECT = """
         w.status,
         w.priority,
         w.closed_at,
+        g.archived_at AS group_archived_at,
         COALESCE(w.archived_at, g.archived_at) AS archived_at,
+        CASE
+            WHEN w.archived_at IS NOT NULL THEN 'workorder'
+            WHEN g.archived_at IS NOT NULL THEN 'group'
+            ELSE NULL
+        END AS archived_by,
         w.created_at,
         w.updated_at,
         (
@@ -1461,6 +1468,16 @@ def _row_to_summary(row: sqlite3.Row) -> WorkorderSummary:
         updated_at=str(row["updated_at"]),
         closed_at=str(row["closed_at"]) if row["closed_at"] is not None else None,
         archived_at=str(row["archived_at"]) if row["archived_at"] is not None else None,
+        archived_by=(
+            ArchiveSource(row["archived_by"])
+            if row["archived_by"] is not None
+            else None
+        ),
+        group_archived_at=(
+            str(row["group_archived_at"])
+            if row["group_archived_at"] is not None
+            else None
+        ),
         observation_count=int(row["observation_count"]),
         tags=_parse_tags(row["tags_concat"]),
     )
@@ -1481,6 +1498,16 @@ def _row_to_workorder(row: sqlite3.Row, links: WorkorderLinks) -> Workorder:
         updated_at=str(row["updated_at"]),
         closed_at=str(row["closed_at"]) if row["closed_at"] is not None else None,
         archived_at=str(row["archived_at"]) if row["archived_at"] is not None else None,
+        archived_by=(
+            ArchiveSource(row["archived_by"])
+            if row["archived_by"] is not None
+            else None
+        ),
+        group_archived_at=(
+            str(row["group_archived_at"])
+            if row["group_archived_at"] is not None
+            else None
+        ),
         observation_count=int(row["observation_count"]),
         tags=_parse_tags(row["tags_concat"]),
         links=links,

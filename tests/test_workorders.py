@@ -9,6 +9,7 @@ from workorder_mcp.db import Database
 from workorder_mcp.errors import ConflictError, NotFoundError, ValidationError
 from workorder_mcp.groups import GroupRepository
 from workorder_mcp.models import (
+    ArchiveSource,
     WorkorderKind,
     WorkorderLink,
     WorkorderLinks,
@@ -993,6 +994,8 @@ def test_archived_workorders_are_excluded_but_retrievable(
     archived = workorders.set_workorder_archived(workorder.public_id, True)
 
     assert archived.archived_at is not None
+    assert archived.archived_by is ArchiveSource.WORKORDER
+    assert archived.group_archived_at is None
     assert workorders.list_workorders().total == 0
     assert workorders.list_workorders(include_archived=True).total == 1
     assert workorders.get_workorder(workorder.public_id).archived_at is not None
@@ -1058,16 +1061,46 @@ def test_archived_group_hides_its_workorders(
     groups.create_group("Backend", "Backend work")
     workorder = workorders.create_workorder("Backend", "Task", "Brief")
 
-    groups.set_group_archived("Backend", True)
+    group = groups.set_group_archived("Backend", True)
 
     assert workorders.list_workorders().total == 0
     assert workorders.list_workorders(include_archived=True).total == 1
     fetched = workorders.get_workorder(workorder.public_id)
-    assert fetched.archived_at is not None
+    assert fetched.archived_at == group.archived_at
+    assert fetched.archived_by is ArchiveSource.GROUP
+    assert fetched.group_archived_at == group.archived_at
     assert fetched.title == "Task"
+
+    # Every hidden row carries an effective archive timestamp and a source.
+    all_rows = workorders.list_workorders(include_archived=True).items
+    visible_ids = {item.public_id for item in workorders.list_workorders().items}
+    for row in all_rows:
+        assert (row.public_id in visible_ids) == (row.archived_at is None)
+        assert (row.archived_at is None) == (row.archived_by is None)
 
     groups.set_group_archived("Backend", False)
     assert workorders.list_workorders().total == 1
+
+
+def test_workorder_archive_takes_precedence_over_group_archive(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorder = workorders.create_workorder("Backend", "Task", "Brief")
+    own = workorders.set_workorder_archived(workorder.public_id, True)
+    group = groups.set_group_archived("Backend", True)
+
+    fetched = workorders.get_workorder(workorder.public_id)
+
+    assert fetched.archived_at == own.archived_at
+    assert fetched.archived_by is ArchiveSource.WORKORDER
+    assert fetched.group_archived_at == group.archived_at
+
+    groups.set_group_archived("Backend", False)
+    still_archived = workorders.get_workorder(workorder.public_id)
+    assert still_archived.archived_by is ArchiveSource.WORKORDER
+    assert still_archived.group_archived_at is None
 
 
 def test_archived_workorder_archive_is_idempotent(

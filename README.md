@@ -277,6 +277,15 @@ default `listGroups` and `listWorkorders` results but remain retrievable by ID.
 Pass `archived=false` to restore, or `include_archived=true` to list them. The
 server never hard-deletes groups or workorders.
 
+Workorder results explain *why* a row is hidden:
+
+- `archived_at` is the effective archive timestamp (own or group).
+- `archived_by` is `"workorder"` or `"group"`.
+- `group_archived_at` is the containing group's archive timestamp, if any.
+
+A workorder archived directly reports `archived_by="workorder"` even when its
+group is also archived; `group_archived_at` still exposes the group state.
+
 Archiving freezes content. Archived groups and workorders are read-only:
 `createWorkorder`, `createWorkorders`, `updateWorkorder`, `completeWorkorder`,
 `updateGroup`, `addObservation`, and `updateObservation` reject writes with an

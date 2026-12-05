@@ -1144,6 +1144,8 @@ def _workorder_summary(workorder: Workorder | WorkorderSummary) -> WorkorderSumm
         updated_at=workorder.updated_at,
         closed_at=workorder.closed_at,
         archived_at=workorder.archived_at,
+        archived_by=workorder.archived_by,
+        group_archived_at=workorder.group_archived_at,
         observation_count=workorder.observation_count,
         tags=list(workorder.tags),
     )
@@ -1164,6 +1166,8 @@ def _workorder(workorder: Workorder) -> WorkorderResult:
         updated_at=workorder.updated_at,
         closed_at=workorder.closed_at,
         archived_at=workorder.archived_at,
+        archived_by=workorder.archived_by,
+        group_archived_at=workorder.group_archived_at,
         observation_count=workorder.observation_count,
         tags=list(workorder.tags),
         links=WorkorderLinksResult(

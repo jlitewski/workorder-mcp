@@ -6,7 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from workorder_mcp.models import WorkorderKind, WorkorderStatus
+from workorder_mcp.models import ArchiveSource, WorkorderKind, WorkorderStatus
 
 
 class GroupSummaryResult(BaseModel):
@@ -44,7 +44,15 @@ class WorkorderSummaryResult(BaseModel):
     priority: int | None
     updated_at: str
     closed_at: str | None
-    archived_at: str | None
+    archived_at: str | None = Field(
+        description="Effective archive timestamp, or null when visible.",
+    )
+    archived_by: ArchiveSource | None = Field(
+        description="What hides this workorder: 'workorder' or 'group'.",
+    )
+    group_archived_at: str | None = Field(
+        description="Archive timestamp of the containing group, if any.",
+    )
     observation_count: int
     tags: list[str]
 
@@ -130,7 +138,15 @@ class WorkorderResult(BaseModel):
     created_at: str
     updated_at: str
     closed_at: str | None
-    archived_at: str | None
+    archived_at: str | None = Field(
+        description="Effective archive timestamp, or null when visible.",
+    )
+    archived_by: ArchiveSource | None = Field(
+        description="What hides this workorder: 'workorder' or 'group'.",
+    )
+    group_archived_at: str | None = Field(
+        description="Archive timestamp of the containing group, if any.",
+    )
     observation_count: int
     tags: list[str]
     links: WorkorderLinksResult

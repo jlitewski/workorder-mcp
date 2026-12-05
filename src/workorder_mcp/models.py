@@ -34,6 +34,13 @@ class WorkorderSort(StrEnum):
     PRIORITY = "priority"
 
 
+class ArchiveSource(StrEnum):
+    """Why a workorder is hidden from default lists."""
+
+    WORKORDER = "workorder"
+    GROUP = "group"
+
+
 @dataclass(frozen=True, slots=True)
 class Group:
     """A named group of workorders."""
@@ -77,6 +84,8 @@ class WorkorderSummary:
     updated_at: str
     closed_at: str | None
     archived_at: str | None
+    archived_by: ArchiveSource | None
+    group_archived_at: str | None
     observation_count: int
     tags: tuple[str, ...]
 
@@ -132,6 +141,8 @@ class Workorder:
     updated_at: str
     closed_at: str | None
     archived_at: str | None
+    archived_by: ArchiveSource | None
+    group_archived_at: str | None
     observation_count: int
     tags: tuple[str, ...]
     links: WorkorderLinks

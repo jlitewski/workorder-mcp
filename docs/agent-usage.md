@@ -179,7 +179,10 @@ archiveGroup(name_or_shorthand="A")
 ```
 
 Archived items are hidden from default lists but remain retrievable by ID.
-Nothing is hard-deleted. Archiving freezes content: workorder creation, updates,
+Nothing is hard-deleted. Workorder results include `archived_at` (effective
+timestamp), `archived_by` (`"workorder"` or `"group"`), and
+`group_archived_at`, so a row hidden by its group is distinguishable from one
+archived directly. Archiving freezes content: workorder creation, updates,
 completion, group metadata edits, and observation edits against an archived
 group or workorder are rejected. Restore the group with
 `archiveGroup(..., archived=False)` before editing it.
