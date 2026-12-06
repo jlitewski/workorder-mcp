@@ -200,7 +200,7 @@ they become separate workorders. A batch accepts at most 100 items.
 | `sort` | Order |
 | --- | --- |
 | omitted | Relevance when `query` is set, otherwise `updated` |
-| `relevance` | Best text match first; requires a query of at least 3 characters |
+| `relevance` | Best text match first; requires a query with a term of at least 3 characters |
 | `updated` | Newest activity first (feed order) |
 | `id` | Creation order (`A-1`, `A-2`, ...) |
 | `priority` | Lower priority first, unprioritized last, then creation order |
@@ -215,11 +215,15 @@ Other filters are `group`, `status`, `kind`, `query`, `tags`,
 
 ### Text search
 
-`query` performs a case-insensitive substring match over `title`, `brief`, and
-`description`. When `query` is present and `sort` is omitted, results are ranked
-by BM25 relevance with title weighted above brief and description. Queries
-shorter than three characters fall back to activity order because the FTS5
-trigram tokenizer cannot match them. `listGroups` still performs a plain
+`query` matches workorders whose `title`, `brief`, or `description` contain
+every whitespace-separated term, in any position. Terms are case-insensitive
+literal substrings, so identifiers such as `A-1` or `magnetometer-hall` match,
+punctuation at a term's edges is ignored, and FTS5 query syntax such as `OR`
+or `*` is matched literally rather than interpreted. Terms of at least three
+characters drive BM25 ranking, weighted title above brief above description;
+shorter terms only filter. When `query` is present and `sort` is omitted,
+results are ranked by relevance; queries with no term of at least three
+characters fall back to activity order. `listGroups` still performs a plain
 substring match over group name, brief, and description. Observations are not
 searched. Empty queries are ignored.
 
@@ -327,6 +331,9 @@ by relevance when `query` is set and `sort` is omitted; pass `sort="updated"`
 to keep activity order. Schema version 7 builds the search index automatically
 for existing workorders. SQLite must be built with FTS5 and the trigram
 tokenizer.
+Version 0.3.1 changes multi-word queries from a contiguous phrase match to an
+every-term match, so the words no longer need to be adjacent. Each term is a
+literal substring; query syntax such as `OR` or `*` is not interpreted.
 
 ### Group shorthands
 

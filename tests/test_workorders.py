@@ -544,6 +544,105 @@ def test_batch_created_workorders_are_searchable(
     ]
 
 
+def test_list_workorders_matches_terms_that_are_not_adjacent(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    target = workorders.create_workorder(
+        "Backend",
+        "Calibrate magnetometer",
+        "Brief",
+        "Recalibrate after calibration drift.",
+    )
+    workorders.create_workorder("Backend", "Unrelated sensor", "Brief")
+
+    forward = workorders.list_workorders(query="magnetometer calibration")
+    reverse = workorders.list_workorders(query="calibration magnetometer")
+
+    assert [item.public_id for item in forward.items] == [target.public_id]
+    assert [item.public_id for item in reverse.items] == [target.public_id]
+
+
+def test_list_workorders_ignores_punctuation_at_term_edges(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    target = workorders.create_workorder(
+        "Backend",
+        "Calibrate magnetometer",
+        "Brief",
+        "Recalibrate after calibration drift.",
+    )
+
+    page = workorders.list_workorders(query="Magnetometer, calibration.")
+
+    assert [item.public_id for item in page.items] == [target.public_id]
+
+
+def test_list_workorders_matches_hyphenated_identifiers(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    target = workorders.create_workorder("Backend", "Fix magnetometer-hall drift", "Brief")
+
+    literal = workorders.list_workorders(query="magnetometer-hall")
+    split = workorders.list_workorders(query="magnetometer hall")
+
+    assert [item.public_id for item in literal.items] == [target.public_id]
+    assert [item.public_id for item in split.items] == [target.public_id]
+
+
+def test_list_workorders_treats_query_syntax_as_literal_text(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    target = workorders.create_workorder(
+        "Backend",
+        "Calibrate magnetometer",
+        "Brief",
+        "Recalibrate after calibration drift.",
+    )
+
+    # Under FTS5 syntax "OR" would match as an operator; as a literal term it
+    # requires the letters "or" to appear, which the target does not contain.
+    assert workorders.list_workorders(query="magnetometer OR calibration").total == 0
+    assert [
+        item.public_id
+        for item in workorders.list_workorders(query="magnetometer calibration").items
+    ] == [target.public_id]
+
+
+def test_list_workorders_requires_short_terms_literally(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    match = workorders.create_workorder("Backend", "Parser", "for", "CI runs nightly")
+    workorders.create_workorder("Backend", "Parser", "for", "")
+    workorders.create_workorder("Backend", "Circuit", "Brief", "")
+
+    page = workorders.list_workorders(query="for ci")
+
+    assert [item.public_id for item in page.items] == [match.public_id]
+
+
+def test_list_workorders_punctuation_only_query_matches_literally(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    target = workorders.create_workorder("Backend", "Title", "Brief", "cost 100%%% overrun")
+    workorders.create_workorder("Backend", "Other", "Brief", "plain text")
+
+    page = workorders.list_workorders(query="%%%")
+
+    assert [item.public_id for item in page.items] == [target.public_id]
+
+
 def test_list_workorders_paginates(
     repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
 ) -> None:

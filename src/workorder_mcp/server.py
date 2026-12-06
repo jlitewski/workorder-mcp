@@ -85,8 +85,9 @@ INSTRUCTIONS = """
 Track repository-local workorders without loading unnecessary context.
 
 Use listGroups and listWorkorders for compact discovery. Filter with query,
-tags, status, kind, and closed dates. A text query is ranked by relevance by
-default; pass sort="priority" or sort="id" for a planned queue. Use
+tags, status, kind, and closed dates. A text query matches workorders
+containing every term, in any position, and is ranked by relevance by default;
+pass sort="priority" or sort="id" for a planned queue. Use
 createWorkorders for atomic batch imports. Decode dependencies with
 blocked_by and relates_to instead of prose. Record durable cross-workorder
 context in observations, and prefer completeWorkorder when closing leaves
@@ -615,9 +616,10 @@ def _register_tools(
             str | None,
             Field(
                 description=(
-                    "Optional case-insensitive text search over title, brief, and "
-                    "description. Results are relevance-ranked when sort is omitted. "
-                    "Observations are not searched."
+                    "Optional text search over title, brief, and description. Every "
+                    "whitespace-separated term must appear, matched as a literal "
+                    "case-insensitive substring. Results are relevance-ranked when "
+                    "sort is omitted. Observations are not searched."
                 ),
                 max_length=200,
             ),
@@ -659,8 +661,8 @@ def _register_tools(
                 description=(
                     "Ordering: omit for relevance when query is set, otherwise "
                     "'updated' (newest activity). Pass 'updated', 'id', or "
-                    "'priority' to override; 'relevance' requires a query of at "
-                    "least 3 characters."
+                    "'priority' to override; 'relevance' requires a query with "
+                    "a term of at least 3 characters."
                 ),
             ),
         ] = None,
@@ -669,9 +671,10 @@ def _register_tools(
     ) -> WorkorderPageResult:
         """List compact workorder summaries.
 
-        With a query, results are ranked by relevance by default. Pass
-        sort="updated", "id", or "priority" to override. Long descriptions are
-        omitted. Use getWorkorder for one full record.
+        With a query, every term must appear and results are ranked by
+        relevance by default. Pass sort="updated", "id", or "priority" to
+        override. Long descriptions are omitted. Use getWorkorder for one full
+        record.
         """
 
         return _workorder_page(

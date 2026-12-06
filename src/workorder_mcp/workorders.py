@@ -146,7 +146,7 @@ _WORKORDER_SELECT = _WORKORDER_COLUMNS + _WORKORDER_FROM
 
 _FTS_JOIN = " JOIN workorder_fts ON workorder_fts.rowid = w.id"
 
-_MIN_FTS_QUERY_LENGTH = 3
+_MIN_FTS_TERM_LENGTH = 3
 _FTS_TITLE_WEIGHT = 10.0
 _FTS_BRIEF_WEIGHT = 5.0
 _FTS_DESCRIPTION_WEIGHT = 1.0
@@ -373,11 +373,12 @@ class WorkorderRepository:
     ) -> WorkorderPage:
         """List workorders in the requested order.
 
-        *query* is a case-insensitive substring match against title, brief, and
-        description. When *sort* is omitted, matching workorders are ranked by
-        BM25 relevance; observations are not searched. *closed_after* and
-        *closed_before* are inclusive ISO 8601 bounds on closed_at and only
-        match closed workorders.
+        *query* matches workorders whose title, brief, or description contain
+        every whitespace-separated term as a case-insensitive literal
+        substring, in any position. When *sort* is omitted, matching workorders
+        are ranked by BM25 relevance; observations are not searched.
+        *closed_after* and *closed_before* are inclusive ISO 8601 bounds on
+        closed_at and only match closed workorders.
         """
 
         limit = page_limit(limit, MAX_WORKORDER_PAGE_SIZE)
@@ -385,8 +386,9 @@ class WorkorderRepository:
         status_value = _coerce_status(status) if status is not None else None
         kind_value = _coerce_kind(kind) if kind is not None else None
         query_value = optional_search_query(query)
-        fts_query = _fts_query(query_value)
-        sort_value = _resolve_sort(sort, query_value, fts_query)
+        fts_terms, literal_terms = _search_terms(query_value)
+        fts_query = _fts_match(fts_terms) if fts_terms else None
+        sort_value = _resolve_sort(sort, query_value, fts_terms)
         tags_value = normalize_tags(tags, field="tags")
         closed_after_value = optional_timestamp(closed_after, field="closed_after")
         closed_before_value = optional_timestamp(closed_before, field="closed_before")
@@ -416,11 +418,16 @@ class WorkorderRepository:
                 clauses.append("w.kind = ?")
                 parameters.append(kind_value.value)
 
+            literal_patterns = list(literal_terms)
+            if query_value is not None and fts_query is None and not literal_patterns:
+                # The query has no searchable terms, for example "%%%"; keep the
+                # whole query as one literal substring filter.
+                literal_patterns.append(query_value)
             if fts_query is not None:
                 clauses.append("workorder_fts MATCH ?")
                 parameters.append(fts_query)
-            elif query_value is not None:
-                pattern = query_value.lower()
+            for pattern in literal_patterns:
+                lowered = pattern.lower()
                 clauses.append(
                     "("
                     "instr(lower(w.title), ?) > 0 "
@@ -428,7 +435,7 @@ class WorkorderRepository:
                     "OR instr(lower(w.description), ?) > 0"
                     ")"
                 )
-                parameters.extend([pattern, pattern, pattern])
+                parameters.extend([lowered, lowered, lowered])
 
             for tag in tags_value:
                 clauses.append(
@@ -1008,29 +1015,72 @@ def _is_closed_status(value: WorkorderStatus) -> bool:
     return value in CLOSED_STATUSES
 
 
-def _fts_query(query: str | None) -> str | None:
-    """Return a literal FTS5 phrase query, or None when trigrams cannot match."""
+def _search_terms(
+    query: str | None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split a query into ranked FTS terms and short literal terms.
 
-    if query is None or len(query) < _MIN_FTS_QUERY_LENGTH:
-        return None
-    return '"' + query.replace('"', '""') + '"'
+    Terms are whitespace-separated with non-alphanumeric edges stripped, so
+    prose punctuation does not break matching. Terms of at least
+    ``_MIN_FTS_TERM_LENGTH`` characters are matched through FTS5 and drive
+    ranking; shorter terms must still appear literally and only filter.
+    """
+
+    if query is None:
+        return (), ()
+    fts_terms: list[str] = []
+    literal_terms: list[str] = []
+    for token in query.split():
+        term = _strip_term_edges(token)
+        if not term:
+            continue
+        if len(term) >= _MIN_FTS_TERM_LENGTH:
+            fts_terms.append(term)
+        else:
+            literal_terms.append(term)
+    return tuple(dict.fromkeys(fts_terms)), tuple(dict.fromkeys(literal_terms))
+
+
+def _strip_term_edges(token: str) -> str:
+    """Strip non-alphanumeric characters from both ends of a query term."""
+
+    start = 0
+    end = len(token)
+    while start < end and not token[start].isalnum():
+        start += 1
+    while end > start and not token[end - 1].isalnum():
+        end -= 1
+    return token[start:end]
+
+
+def _quote_fts_term(term: str) -> str:
+    """Quote a term so FTS5 treats it as a literal phrase, not syntax."""
+
+    return '"' + term.replace('"', '""') + '"'
+
+
+def _fts_match(terms: Sequence[str]) -> str:
+    """Join terms into an FTS5 AND query of literal phrases."""
+
+    return " AND ".join(_quote_fts_term(term) for term in terms)
 
 
 def _resolve_sort(
     sort: WorkorderSort | str | None,
     query_value: str | None,
-    fts_query: str | None,
+    fts_terms: tuple[str, ...],
 ) -> WorkorderSort:
     if sort is None:
-        return WorkorderSort.RELEVANCE if fts_query is not None else WorkorderSort.UPDATED
+        return WorkorderSort.RELEVANCE if fts_terms else WorkorderSort.UPDATED
 
     value = _coerce_sort(sort)
     if value is WorkorderSort.RELEVANCE:
         if query_value is None:
             raise ValidationError("sort 'relevance' requires a query.")
-        if fts_query is None:
+        if not fts_terms:
             raise ValidationError(
-                f"sort 'relevance' requires a query of at least {_MIN_FTS_QUERY_LENGTH} characters."
+                "sort 'relevance' requires a query with at least one term of "
+                f"at least {_MIN_FTS_TERM_LENGTH} characters."
             )
     return value
 

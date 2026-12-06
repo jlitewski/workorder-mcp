@@ -78,8 +78,9 @@ listWorkorders(status="done", closed_after="2026-12-01T00:00:00Z")
 
 With a query, the default order is BM25 relevance. Without one, the default is
 newest activity first (feed order). Pass `sort="updated"` to keep activity order
-with a query, or `sort="priority"` / `sort="id"` for a planned queue. Relevance
-needs a query of at least three characters.
+with a query, or `sort="priority"` / `sort="id"` for a planned queue. A query
+matches workorders containing every term, in any position, and relevance needs
+at least one term of at least three characters.
 
 Fetch a full workorder only after selecting one:
 

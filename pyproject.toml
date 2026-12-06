@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "workorder-mcp"
-version = "0.3.0"
+version = "0.3.1"
 description = "Repository-local workorder tracking for coding agents over MCP"
 readme = "README.md"
 license = "MIT"
