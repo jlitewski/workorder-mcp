@@ -573,6 +573,54 @@ async def test_text_search_tools(client: Client) -> None:
 
 
 @pytest.mark.anyio
+async def test_list_workorders_ranks_queries_by_relevance_by_default(client: Client) -> None:
+    await client.call_tool("createGroup", {"name": "Backend", "brief": "Brief"})
+    await client.call_tool(
+        "createWorkorders",
+        {
+            "group": "A",
+            "items": [
+                {"title": "zqx alpha keyword", "brief": "Brief one"},
+                {
+                    "title": "Other",
+                    "brief": "Other brief",
+                    "description": "zqx alpha keyword",
+                },
+            ],
+        },
+    )
+
+    ranked = await client.call_tool("listWorkorders", {"query": "alpha keyword"})
+    explicit = await client.call_tool(
+        "listWorkorders",
+        {"query": "alpha keyword", "sort": "relevance"},
+    )
+    overridden = await client.call_tool(
+        "listWorkorders",
+        {"query": "alpha keyword", "sort": "updated"},
+    )
+    missing = await client.call_tool("listWorkorders", {"sort": "relevance"})
+
+    assert ranked.structured_content is not None
+    assert [item["workorder_id"] for item in ranked.structured_content["items"]] == [
+        "A-1",
+        "A-2",
+    ]
+    assert explicit.structured_content is not None
+    assert [item["workorder_id"] for item in explicit.structured_content["items"]] == [
+        "A-1",
+        "A-2",
+    ]
+    assert overridden.structured_content is not None
+    assert [item["workorder_id"] for item in overridden.structured_content["items"]] == [
+        "A-2",
+        "A-1",
+    ]
+    assert missing.is_error is True
+    assert "requires a query" in text_content(missing)
+
+
+@pytest.mark.anyio
 async def test_complete_workorder_tool_records_evidence_atomically(client: Client) -> None:
     await client.call_tool("createGroup", {"name": "Backend", "brief": "Brief"})
     await client.call_tool("createWorkorder", {"group": "A", "title": "Verify", "brief": "Brief"})

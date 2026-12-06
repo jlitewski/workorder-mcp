@@ -424,6 +424,126 @@ def test_list_workorders_query_combines_with_filters(
     assert page.total == 1
 
 
+def test_list_workorders_ranks_query_results_by_relevance(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    title_match = workorders.create_workorder("Backend", "zqx alpha keyword", "Brief one")
+    brief_match = workorders.create_workorder("Backend", "Other title", "zqx alpha keyword")
+    description_match = workorders.create_workorder(
+        "Backend",
+        "Another title",
+        "Another brief",
+        "zqx alpha keyword",
+    )
+
+    page = workorders.list_workorders(query="alpha keyword")
+
+    assert [item.public_id for item in page.items] == [
+        title_match.public_id,
+        brief_match.public_id,
+        description_match.public_id,
+    ]
+    assert page.total == 3
+
+
+def test_list_workorders_query_ranking_can_be_overridden(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    title_match = workorders.create_workorder("Backend", "zqx alpha keyword", "Brief one")
+    description_match = workorders.create_workorder(
+        "Backend",
+        "Other title",
+        "Other brief",
+        "zqx alpha keyword",
+    )
+
+    ranked = workorders.list_workorders(query="alpha keyword")
+    by_activity = workorders.list_workorders(query="alpha keyword", sort="updated")
+    by_id = workorders.list_workorders(query="alpha keyword", sort="id")
+
+    assert [item.public_id for item in ranked.items] == [
+        title_match.public_id,
+        description_match.public_id,
+    ]
+    assert [item.public_id for item in by_activity.items] == [
+        description_match.public_id,
+        title_match.public_id,
+    ]
+    assert [item.public_id for item in by_id.items] == [
+        title_match.public_id,
+        description_match.public_id,
+    ]
+
+
+def test_list_workorders_short_query_keeps_substring_behavior(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    older = workorders.create_workorder("Backend", "red zebra", "Brief")
+    newer = workorders.create_workorder("Backend", "Other", "Other brief", "re")
+
+    page = workorders.list_workorders(query="re")
+
+    assert [item.public_id for item in page.items] == [newer.public_id, older.public_id]
+    with pytest.raises(ValidationError, match="at least 3 characters"):
+        workorders.list_workorders(query="re", sort="relevance")
+
+
+def test_list_workorders_explicit_relevance_requires_a_query(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    _, workorders, _ = repositories
+
+    with pytest.raises(ValidationError, match="requires a query"):
+        workorders.list_workorders(sort="relevance")
+
+
+def test_update_workorder_refreshes_the_relevance_index(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    first = workorders.create_workorder("Backend", "alpha keyword", "Brief")
+    second = workorders.create_workorder("Backend", "Other", "Brief")
+
+    assert [item.public_id for item in workorders.list_workorders(query="alpha keyword").items] == [
+        first.public_id
+    ]
+
+    workorders.update_workorder(second.public_id, title="alpha keyword")
+
+    assert workorders.list_workorders(query="alpha keyword").items[0].public_id == second.public_id
+
+    workorders.update_workorder(first.public_id, title="Renamed")
+
+    assert [item.public_id for item in workorders.list_workorders(query="alpha keyword").items] == [
+        second.public_id
+    ]
+
+
+def test_batch_created_workorders_are_searchable(
+    repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
+) -> None:
+    groups, workorders, _ = repositories
+    groups.create_group("Backend", "Backend work")
+    workorders.create_workorders(
+        "Backend",
+        [
+            WorkorderDraft(title="alpha keyword", brief="Brief"),
+            WorkorderDraft(title="Unrelated", brief="Brief"),
+        ],
+    )
+
+    assert [item.public_id for item in workorders.list_workorders(query="alpha keyword").items] == [
+        "A-1"
+    ]
+
+
 def test_list_workorders_paginates(
     repositories: tuple[GroupRepository, WorkorderRepository, CounterClock],
 ) -> None:

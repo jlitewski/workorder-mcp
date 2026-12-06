@@ -76,8 +76,10 @@ listWorkorders(tags=["auth"])
 listWorkorders(status="done", closed_after="2026-12-01T00:00:00Z")
 ```
 
-The default order is newest activity first, which is feed order. Use
-`sort="priority"` or `sort="id"` for a planned queue.
+With a query, the default order is BM25 relevance. Without one, the default is
+newest activity first (feed order). Pass `sort="updated"` to keep activity order
+with a query, or `sort="priority"` / `sort="id"` for a planned queue. Relevance
+needs a query of at least three characters.
 
 Fetch a full workorder only after selecting one:
 

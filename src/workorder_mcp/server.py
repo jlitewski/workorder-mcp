@@ -85,8 +85,9 @@ INSTRUCTIONS = """
 Track repository-local workorders without loading unnecessary context.
 
 Use listGroups and listWorkorders for compact discovery. Filter with query,
-tags, status, kind, and closed dates; sort by priority or ID for a planned
-queue. Use createWorkorders for atomic batch imports. Decode dependencies with
+tags, status, kind, and closed dates. A text query is ranked by relevance by
+default; pass sort="priority" or sort="id" for a planned queue. Use
+createWorkorders for atomic batch imports. Decode dependencies with
 blocked_by and relates_to instead of prose. Record durable cross-workorder
 context in observations, and prefer completeWorkorder when closing leaves
 evidence. Mutations return compact summaries; fetch full descriptions, history,
@@ -615,7 +616,8 @@ def _register_tools(
             Field(
                 description=(
                     "Optional case-insensitive text search over title, brief, and "
-                    "description. Observations are not searched."
+                    "description. Results are relevance-ranked when sort is omitted. "
+                    "Observations are not searched."
                 ),
                 max_length=200,
             ),
@@ -652,22 +654,24 @@ def _register_tools(
             ),
         ] = None,
         sort: Annotated[
-            WorkorderSort,
+            WorkorderSort | None,
             Field(
                 description=(
-                    "Ordering: 'updated' (activity, default), 'id' (creation order), "
-                    "or 'priority' (lower first, unprioritized last)."
+                    "Ordering: omit for relevance when query is set, otherwise "
+                    "'updated' (newest activity). Pass 'updated', 'id', or "
+                    "'priority' to override; 'relevance' requires a query of at "
+                    "least 3 characters."
                 ),
             ),
-        ] = WorkorderSort.UPDATED,
+        ] = None,
         limit: WorkorderLimitArg = DEFAULT_WORKORDER_PAGE_SIZE,
         offset: WorkorderOffsetArg = 0,
     ) -> WorkorderPageResult:
         """List compact workorder summaries.
 
-        The default order is newest activity first, which is feed order, not
-        backlog order. Use sort="priority" or sort="id" for planned queues.
-        Long descriptions are omitted. Use getWorkorder for one full record.
+        With a query, results are ranked by relevance by default. Pass
+        sort="updated", "id", or "priority" to override. Long descriptions are
+        omitted. Use getWorkorder for one full record.
         """
 
         return _workorder_page(

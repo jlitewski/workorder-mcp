@@ -35,6 +35,7 @@ class WorkorderSort(StrEnum):
     UPDATED = "updated"
     ID = "id"
     PRIORITY = "priority"
+    RELEVANCE = "relevance"
 
 
 class ArchiveSource(StrEnum):

@@ -280,6 +280,86 @@ def test_migrated_database_is_idempotent(tmp_path: Path) -> None:
         connection.close()
 
 
+def fts_match_count(connection: sqlite3.Connection, phrase: str) -> int:
+    row = connection.execute(
+        "SELECT COUNT(*) FROM workorder_fts WHERE workorder_fts MATCH ?",
+        (phrase,),
+    ).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def test_migration_builds_fts_index_for_existing_rows(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.sqlite"
+    connection = sqlite3.connect(path)
+    try:
+        for statement in SCHEMA_STATEMENTS:
+            connection.execute(statement)
+        connection.execute(f"PRAGMA user_version = {BASE_SCHEMA_VERSION}")
+        group_id = insert_group(connection)
+        insert_workorder(connection, group_id)
+        connection.commit()
+    finally:
+        connection.close()
+
+    Database(path).initialize()
+
+    connection = sqlite3.connect(path)
+    try:
+        matches = connection.execute(
+            "SELECT rowid FROM workorder_fts WHERE workorder_fts MATCH 'login'"
+        ).fetchall()
+    finally:
+        connection.close()
+
+    assert len(matches) == 1
+
+
+def test_fts_index_tracks_inserts_updates_and_deletes(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    connection = database.connect()
+    try:
+        group_id = insert_group(connection)
+        workorder_id = insert_workorder(connection, group_id)
+        assert fts_match_count(connection, "fix") == 1
+
+        connection.execute(
+            "UPDATE workorders SET title = 'Renamed' WHERE id = ?",
+            (workorder_id,),
+        )
+        assert fts_match_count(connection, "fix") == 0
+        assert fts_match_count(connection, "renamed") == 1
+
+        connection.execute(
+            "UPDATE workorders SET description = 'new context' WHERE id = ?",
+            (workorder_id,),
+        )
+        assert fts_match_count(connection, "new context") == 1
+
+        connection.execute("DELETE FROM workorders WHERE id = ?", (workorder_id,))
+        assert fts_match_count(connection, "renamed") == 0
+        assert fts_match_count(connection, "new context") == 0
+    finally:
+        connection.close()
+
+
+def test_missing_fts5_support_is_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_connect = sqlite3.connect
+
+    def fake_connect(database: str, *args: object, **kwargs: object) -> sqlite3.Connection:
+        if database == ":memory:":
+            raise sqlite3.OperationalError("no such module: fts5")
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr("workorder_mcp.db.sqlite3.connect", fake_connect)
+
+    with pytest.raises(DatabaseError, match="FTS5"):
+        Database(tmp_path / "workorders.sqlite").initialize()
+
+
 def test_priority_check_constraint_is_enforced(tmp_path: Path) -> None:
     database = make_database(tmp_path)
     connection = database.connect()

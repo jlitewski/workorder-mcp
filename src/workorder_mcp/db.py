@@ -10,7 +10,7 @@ from workorder_mcp.config import AGENTS_DIRECTORY
 from workorder_mcp.errors import DatabaseError, SchemaVersionError
 
 BASE_SCHEMA_VERSION = 1
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 REQUIRED_TABLES = frozenset(
     {
@@ -20,6 +20,7 @@ REQUIRED_TABLES = frozenset(
         "observations",
         "workorder_links",
         "workorder_tags",
+        "workorder_fts",
     }
 )
 
@@ -28,6 +29,9 @@ REQUIRED_TRIGGERS = frozenset(
         "workorder_history_no_update",
         "workorder_history_no_delete",
         "observations_no_delete",
+        "workorders_fts_ai",
+        "workorders_fts_ad",
+        "workorders_fts_au",
     }
 )
 
@@ -226,6 +230,47 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
         ON workorder_tags(tag, workorder_id)
         """,
     ),
+    7: (
+        """
+        CREATE VIRTUAL TABLE workorder_fts USING fts5(
+            title,
+            brief,
+            description,
+            content='workorders',
+            content_rowid='id',
+            tokenize='trigram'
+        )
+        """,
+        """
+        CREATE TRIGGER workorders_fts_ai
+        AFTER INSERT ON workorders
+        BEGIN
+            INSERT INTO workorder_fts(rowid, title, brief, description)
+            VALUES (new.id, new.title, new.brief, new.description);
+        END
+        """,
+        """
+        CREATE TRIGGER workorders_fts_ad
+        AFTER DELETE ON workorders
+        BEGIN
+            INSERT INTO workorder_fts(workorder_fts, rowid, title, brief, description)
+            VALUES ('delete', old.id, old.title, old.brief, old.description);
+        END
+        """,
+        """
+        CREATE TRIGGER workorders_fts_au
+        AFTER UPDATE OF title, brief, description ON workorders
+        BEGIN
+            INSERT INTO workorder_fts(workorder_fts, rowid, title, brief, description)
+            VALUES ('delete', old.id, old.title, old.brief, old.description);
+            INSERT INTO workorder_fts(rowid, title, brief, description)
+            VALUES (new.id, new.title, new.brief, new.description);
+        END
+        """,
+        """
+        INSERT INTO workorder_fts(workorder_fts) VALUES('rebuild')
+        """,
+    ),
 }
 
 
@@ -260,6 +305,8 @@ class Database:
     def initialize(self) -> None:
         """Create or validate the database schema."""
 
+        _require_fts5()
+
         connection = self.connect()
         try:
             version = _read_schema_version(connection)
@@ -291,6 +338,29 @@ class Database:
             connection.close()
 
         _ensure_agents_gitignore(self.path.parent)
+
+
+def _require_fts5() -> None:
+    """Fail fast when SQLite lacks FTS5 or its trigram tokenizer.
+
+    Ranked search needs contiguous-substring matching, which the trigram
+    tokenizer provides. Probe a throwaway in-memory database so a corrupt or
+    unreadable project database cannot masquerade as a missing FTS5 module.
+    """
+
+    probe: sqlite3.Connection | None = None
+    try:
+        probe = sqlite3.connect(":memory:")
+        probe.execute("CREATE VIRTUAL TABLE fts_probe USING fts5(value, tokenize='trigram')")
+    except sqlite3.Error as exc:
+        raise DatabaseError(
+            "This SQLite build lacks FTS5 with the trigram tokenizer, which "
+            "workorder-mcp requires for ranked search. Install a Python/SQLite "
+            f"build with FTS5 enabled. ({exc})"
+        ) from exc
+    finally:
+        if probe is not None:
+            probe.close()
 
 
 def _read_schema_version(connection: sqlite3.Connection) -> int:

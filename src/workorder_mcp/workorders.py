@@ -100,7 +100,7 @@ class _NormalizedDraft:
     tags: tuple[str, ...]
 
 
-_WORKORDER_SELECT = f"""
+_WORKORDER_COLUMNS = f"""
     SELECT
         w.id AS internal_id,
         w.public_id,
@@ -135,9 +135,26 @@ _WORKORDER_SELECT = f"""
             ),
             ''
         ) AS tags_concat
+"""
+
+_WORKORDER_FROM = """
     FROM workorders w
     JOIN groups g ON g.id = w.group_id
 """
+
+_WORKORDER_SELECT = _WORKORDER_COLUMNS + _WORKORDER_FROM
+
+_FTS_JOIN = " JOIN workorder_fts ON workorder_fts.rowid = w.id"
+
+_MIN_FTS_QUERY_LENGTH = 3
+_FTS_TITLE_WEIGHT = 10.0
+_FTS_BRIEF_WEIGHT = 5.0
+_FTS_DESCRIPTION_WEIGHT = 1.0
+_FTS_ORDER = (
+    f"bm25(workorder_fts, {_FTS_TITLE_WEIGHT}, "
+    f"{_FTS_BRIEF_WEIGHT}, {_FTS_DESCRIPTION_WEIGHT}) ASC, "
+    "w.updated_at DESC, w.id DESC"
+)
 
 _ORDER_BY = {
     WorkorderSort.UPDATED: "w.updated_at DESC, w.id DESC",
@@ -350,24 +367,26 @@ class WorkorderRepository:
         closed_after: str | None = None,
         closed_before: str | None = None,
         include_archived: bool = False,
-        sort: WorkorderSort | str = WorkorderSort.UPDATED,
+        sort: WorkorderSort | str | None = None,
         limit: int = DEFAULT_WORKORDER_PAGE_SIZE,
         offset: int = 0,
     ) -> WorkorderPage:
         """List workorders in the requested order.
 
-        *query* is a case-insensitive ASCII substring match against title,
-        brief, and description. Observations are not searched.
-        *closed_after* and *closed_before* are inclusive ISO 8601 bounds on
-        closed_at and only match closed workorders.
+        *query* is a case-insensitive substring match against title, brief, and
+        description. When *sort* is omitted, matching workorders are ranked by
+        BM25 relevance; observations are not searched. *closed_after* and
+        *closed_before* are inclusive ISO 8601 bounds on closed_at and only
+        match closed workorders.
         """
 
         limit = page_limit(limit, MAX_WORKORDER_PAGE_SIZE)
         offset = page_offset(offset)
         status_value = _coerce_status(status) if status is not None else None
         kind_value = _coerce_kind(kind) if kind is not None else None
-        sort_value = _coerce_sort(sort)
         query_value = optional_search_query(query)
+        fts_query = _fts_query(query_value)
+        sort_value = _resolve_sort(sort, query_value, fts_query)
         tags_value = normalize_tags(tags, field="tags")
         closed_after_value = optional_timestamp(closed_after, field="closed_after")
         closed_before_value = optional_timestamp(closed_before, field="closed_before")
@@ -376,6 +395,9 @@ class WorkorderRepository:
         try:
             clauses: list[str] = []
             parameters: list[Any] = []
+            from_sql = _WORKORDER_FROM
+            if fts_query is not None:
+                from_sql += _FTS_JOIN
 
             if not include_archived:
                 clauses.append("COALESCE(w.archived_at, g.archived_at) IS NULL")
@@ -394,7 +416,10 @@ class WorkorderRepository:
                 clauses.append("w.kind = ?")
                 parameters.append(kind_value.value)
 
-            if query_value is not None:
+            if fts_query is not None:
+                clauses.append("workorder_fts MATCH ?")
+                parameters.append(fts_query)
+            elif query_value is not None:
                 pattern = query_value.lower()
                 clauses.append(
                     "("
@@ -422,12 +447,16 @@ class WorkorderRepository:
                 parameters.append(closed_before_value)
 
             where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            # _resolve_sort only returns RELEVANCE when fts_query is set, so the
+            # FTS join is always present for the bm25() ordering below.
+            order_sql = (
+                _FTS_ORDER if sort_value is WorkorderSort.RELEVANCE else _ORDER_BY[sort_value]
+            )
             total = int(
                 connection.execute(
                     f"""
                     SELECT COUNT(*)
-                    FROM workorders w
-                    JOIN groups g ON g.id = w.group_id
+                    {from_sql}
                     {where_sql}
                     """,
                     parameters,
@@ -435,9 +464,10 @@ class WorkorderRepository:
             )
             rows = connection.execute(
                 f"""
-                {_WORKORDER_SELECT}
+                {_WORKORDER_COLUMNS}
+                {from_sql}
                 {where_sql}
-                ORDER BY {_ORDER_BY[sort_value]}
+                ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
                 """,
                 (*parameters, limit, offset),
@@ -976,6 +1006,33 @@ def _coerce_status(
 
 def _is_closed_status(value: WorkorderStatus) -> bool:
     return value in CLOSED_STATUSES
+
+
+def _fts_query(query: str | None) -> str | None:
+    """Return a literal FTS5 phrase query, or None when trigrams cannot match."""
+
+    if query is None or len(query) < _MIN_FTS_QUERY_LENGTH:
+        return None
+    return '"' + query.replace('"', '""') + '"'
+
+
+def _resolve_sort(
+    sort: WorkorderSort | str | None,
+    query_value: str | None,
+    fts_query: str | None,
+) -> WorkorderSort:
+    if sort is None:
+        return WorkorderSort.RELEVANCE if fts_query is not None else WorkorderSort.UPDATED
+
+    value = _coerce_sort(sort)
+    if value is WorkorderSort.RELEVANCE:
+        if query_value is None:
+            raise ValidationError("sort 'relevance' requires a query.")
+        if fts_query is None:
+            raise ValidationError(
+                f"sort 'relevance' requires a query of at least {_MIN_FTS_QUERY_LENGTH} characters."
+            )
+    return value
 
 
 def _coerce_sort(value: WorkorderSort | str) -> WorkorderSort:

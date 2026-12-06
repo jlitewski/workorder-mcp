@@ -28,7 +28,8 @@ projects.
 - Workorder kinds: `feature`, `bug`, `task`, `chore`
 - Workorder statuses: `open`, `in_progress`, `blocked`, `done`, `cancelled`
 - Integer `priority`, free-form `tags`, and configurable list ordering
-- Case-insensitive text search over titles, briefs, and descriptions
+- Case-insensitive, relevance-ranked text search over titles, briefs, and
+  descriptions using SQLite FTS5 BM25
 - Typed `blocked_by`, `blocks`, and `relates` links between workorders
 - `closed_at` timestamps and closed-date filtering
 - Atomic batch creation and "complete with evidence" operations
@@ -156,7 +157,7 @@ workorder-mcp --db /path/to/workorders.sqlite
 | `createWorkorder` | Create a workorder with a group-number ID |
 | `createWorkorders` | Create a batch atomically, returning IDs in input order |
 | `getWorkorder` | Return full workorder details, including links and tags |
-| `listWorkorders` | List compact summaries with filters, search, tags, and sorting |
+| `listWorkorders` | List compact summaries with filters, relevance-ranked search, tags, and sorting |
 | `updateWorkorder` | Update fields, priority, tags, and links; append history |
 | `completeWorkorder` | Set `done` and optionally record evidence in one transaction |
 | `archiveWorkorder` | Archive or restore a workorder |
@@ -198,11 +199,15 @@ they become separate workorders. A batch accepts at most 100 items.
 
 | `sort` | Order |
 | --- | --- |
-| `updated` | Newest activity first (default; feed order) |
+| omitted | Relevance when `query` is set, otherwise `updated` |
+| `relevance` | Best text match first; requires a query of at least 3 characters |
+| `updated` | Newest activity first (feed order) |
 | `id` | Creation order (`A-1`, `A-2`, ...) |
 | `priority` | Lower priority first, unprioritized last, then creation order |
 
-The default is activity order, not backlog order. Use `sort="priority"` for a
+With a query, the default is relevance, not activity order. Without a query, the
+default is activity order, which is feed order rather than backlog order. Pass
+`sort="updated"` to keep activity order with a query, or `sort="priority"` for a
 planned queue.
 
 Other filters are `group`, `status`, `kind`, `query`, `tags`,
@@ -210,9 +215,13 @@ Other filters are `group`, `status`, `kind`, `query`, `tags`,
 
 ### Text search
 
-`query` performs a case-insensitive ASCII substring match over `title`, `brief`,
-and `description`. `listGroups` searches group name, brief, and description.
-Observations are not searched. Empty queries are ignored.
+`query` performs a case-insensitive substring match over `title`, `brief`, and
+`description`. When `query` is present and `sort` is omitted, results are ranked
+by BM25 relevance with title weighted above brief and description. Queries
+shorter than three characters fall back to activity order because the FTS5
+trigram tokenizer cannot match them. `listGroups` still performs a plain
+substring match over group name, brief, and description. Observations are not
+searched. Empty queries are ignored.
 
 ### Dependencies and blockers
 
@@ -313,6 +322,11 @@ Version 0.2.0 changes mutation responses to compact summaries. Call
 `priority`, `tags`, `links`, `closed_at`, and `archived_at` fields in results.
 Version 0.2.1 adds archive provenance (`archived_by`, `group_archived_at`) and
 makes `blocked` status and open blockers prevent completion.
+Version 0.3.0 adds FTS5 relevance ranking. `listWorkorders` now orders results
+by relevance when `query` is set and `sort` is omitted; pass `sort="updated"`
+to keep activity order. Schema version 7 builds the search index automatically
+for existing workorders. SQLite must be built with FTS5 and the trigram
+tokenizer.
 
 ### Group shorthands
 
@@ -419,6 +433,7 @@ The test suite includes:
 - Project-root and database-isolation tests
 - Schema, migration, and integrity tests
 - Group, workorder, history, and observation behavior
+- FTS5 ranking, migration, and trigger-synchronized index tests
 - In-memory MCP tool tests
 - Real stdio subprocess tests
 - Concurrent group and workorder creation tests
@@ -426,7 +441,7 @@ The test suite includes:
 ## Requirements
 
 - Python 3.11 or newer
-- SQLite with `STRICT` table and JSON function support
+- SQLite with `STRICT` table, JSON function, and FTS5 trigram tokenizer support
 
 ## License
 
